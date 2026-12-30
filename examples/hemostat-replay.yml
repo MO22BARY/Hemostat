@@ -20,7 +20,7 @@ jobs:
         env:
           PORT: 3000
 
-      - uses: MO22BARY/hemostat@v0.1.0
+      - uses: MO22BARY/hemostat@v0.1.1
         with:
           # From `hemostat record`, committed to the repository. Secrets are masked at recording.
           trace: tests/session.trace

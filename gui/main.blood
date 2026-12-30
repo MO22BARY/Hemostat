@@ -2,7 +2,7 @@ namespace hemostat.gui
 
 /// Shows a trace, and next to it what a replay found.
 @derive(cli.Command)
-@cli.Command(name: "hemostat-ui", version: "0.1.0")
+@cli.Command(name: "hemostat-ui", version: "0.1.1")
 pub struct Args {
     @cli.Command(positional: true, value_name: "TRACE", help: "The trace to show")
     trace: str,

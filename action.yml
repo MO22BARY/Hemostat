@@ -26,8 +26,8 @@ inputs:
     description: Set to false to report differences without failing the job
     default: "true"
   version:
-    description: Release to download, such as v0.1.0
-    default: v0.1.0
+    description: Release to download, such as v0.1.1
+    default: v0.1.1
   binary:
     description: Use this hemostat instead of downloading one
     default: ""

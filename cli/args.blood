@@ -4,7 +4,7 @@ namespace hemostat.cli
 @derive(cli.Command)
 @cli.Command(
     name: "hemostat",
-    version: "0.1.0",
+    version: "0.1.1",
     after_help: "Exit codes: 0 identical, 1 differences or a failure found, 2 the run itself failed.",
 )
 pub enum Cli {

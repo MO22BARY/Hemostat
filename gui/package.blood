@@ -2,7 +2,7 @@
 /// line needs no graphics libraries.
 Package {
     name: "hemostat_gui"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "hemostat.gui.main"
     deps: [
         Dep { name: "hemostat_core", caps: [] }

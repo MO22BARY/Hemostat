@@ -2,7 +2,7 @@
 /// file format, and the only capability it gets is the file system.
 Package {
     name: "hemostat_store"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Clock, .Fs, .Stdio]
     deps: [
         Dep { name: "hemostat_core", caps: [] }

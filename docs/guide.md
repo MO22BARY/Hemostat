@@ -121,7 +121,7 @@ This replays with requests delayed, lost, sent twice or moved, and reports what 
 This repository is also a GitHub Action. It replays a committed trace against the pull request's build and writes the differences to the job summary:
 
 ```yaml
-- uses: MO22BARY/hemostat@v0.1.0
+- uses: MO22BARY/hemostat@v0.1.1
   with:
     trace: tests/session.trace
     target: http://127.0.0.1:3000

@@ -23,6 +23,6 @@ body:
     id: version
     attributes:
       label: Version and system
-      placeholder: hemostat 0.1.0, Ubuntu 24.04
+      placeholder: hemostat 0.1.1, Ubuntu 24.04
     validations:
       required: true
