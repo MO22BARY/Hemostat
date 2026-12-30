@@ -136,6 +136,7 @@ pub fn Rebinder.request(r: Rebinder, recorded: HttpEvent) -> HttpEvent {
         let name = std.text.ascii_lower_str(h.name)
         if name == "cookie" { h.value = fill_cookies(r, h.value) }
         else if h.value.contains(MASK) && r.bearer is .Some(token) && name == "authorization" { h.value = h.value.replace(MASK, token) }
+        else if is_sensitive_key(name, []) { h.value = fill_token(r, h.value) }
         e.req_headers[i] = move h
     }
     if is_form(e) {
@@ -220,6 +221,13 @@ priv fn fill_cookies(r: Rebinder, value: str) -> str {
         if live is .Some(v) { out.push("${p[0..at]}=$v") } else { out.push(p) }
     }
     out
+}
+
+/// `Bearer <token>` or a bare token, with the live twin of a token the recording holds as it was.
+priv fn fill_token(r: Rebinder, value: str) -> str {
+    let words = value.split(" ")
+    let last = words[words.len() - 1].clone()
+    if r.values.lookup(last) is .Some(v) { "${value[0..value.len() - last.len()]}$v" } else { value.clone() }
 }
 
 /// Replaces whole path segments and query values, never parts of them.
@@ -324,9 +332,12 @@ priv fn rewrite_json(r: Rebinder, v: std.json.Value, key: str, mut out: str, mut
 /// Whether a JSON field holds an id: `id`, `user_id`, `orderId`.
 fn names_id(key: str) -> bool { std.text.ascii_lower_str(key).ends_with("id") }
 
+/// The longest value that is paired. A JWT can take up most of the 8 KB many servers allow a header.
+const PAIRED_MAX: u64 = 8192
+
 /// Whether a value can be told from chance: any number, or text of six bytes and more.
 fn is_distinctive(s: str) -> bool {
-    if s.is_empty() || s.len() > 200 || s == MASK { return false }
+    if s.is_empty() || s.len() > PAIRED_MAX || s == MASK { return false }
     s.len() >= 6 || is_number(s)
 }
 

@@ -82,6 +82,27 @@ test "the last of several cookies with one name counts, as in a browser" {
     assert cookie_sent(r, "sid=rec-2") == "sid=live-2"
 }
 
+priv fn token_sent(r: Rebinder, name: str, recorded: str) -> str {
+    let e = call("GET", "/", "", "")
+    e.req_headers = [Header { name: name.clone(), value: recorded.clone() }]
+    r.request(e).req_headers[0].value.clone()
+}
+
+test "each user of an unredacted recording keeps their own token" {
+    let r = Rebinder.new()
+    // As long as a real JWT.
+    let long = "a.b-".repeat(300)
+    r.learn(call("POST", "/login", "", r#"{"token":"rec-alice"}"#), call("POST", "/login", "", "{\"token\":\"alice-$long\"}"))
+    r.learn(call("POST", "/login", "", "{\"token\":\"$long\"}"), call("POST", "/login", "", r#"{"token":"live-bob"}"#))
+    assert token_sent(r, "Authorization", "Bearer rec-alice") == "Bearer alice-$long"
+    assert token_sent(r, "authorization", "Bearer $long") == "Bearer live-bob"
+    assert token_sent(r, "X-Auth-Token", "rec-alice") == "alice-$long"
+    assert token_sent(r, "Authorization", "Bearer rec-carol") == "Bearer rec-carol"
+    assert token_sent(r, "Authorization", "") == ""
+    // Not a header for secrets.
+    assert token_sent(r, "X-Trace", "rec-alice") == "rec-alice"
+}
+
 test "ids inside encoded JSON and in forms are replaced too" {
     let r = Rebinder.new()
     r.learn(call("POST", "/s", "", r#"{"id":"rec-0001","csrf_secret":"[REDACTED]"}"#), call("POST", "/s", "", r#"{"id":"live 900","csrf_secret":"s&1"}"#))
