@@ -20,6 +20,10 @@ env:
   BLOOD_VERSION: 0.0.26
 
 jobs:
+  test:
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/ci.yml
+
   build:
     strategy:
       fail-fast: false
@@ -48,6 +52,8 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           grep -qF "version: \"${GITHUB_REF_NAME#v}\"" cli/package.blood
+          # The action downloads the release it belongs to.
+          grep -qF "default: $GITHUB_REF_NAME" action.yml
 
       - name: Blood on Linux
         if: runner.os == 'Linux'
@@ -70,7 +76,7 @@ jobs:
         run: |
           mkdir -p "dist/$NAME"
           (cd cli && blood build --release -o "../dist/$NAME/hemostat$EXE")
-          cp README.md "dist/$NAME/"
+          cp README.md LICENSE "dist/$NAME/"
       # On Linux the viewer needs wgpu-native installed; README.md says how. The Windows host of
       # Blood's UI library is experimental, so a failure there does not hold back the command.
       - name: Build the viewer
@@ -95,16 +101,24 @@ jobs:
 
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum hemostat-* | tee SHA256SUMS.txt
+      # Lets anyone check with `gh attestation verify` that a file came from this workflow. GitHub
+      # offers it to public repositories.
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: dist/hemostat-*
       - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

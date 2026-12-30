@@ -4,15 +4,31 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The release workflow runs all of this before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  repository:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Workflows
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color
+      - name: Shell scripts
+        run: git ls-files '*.sh' | xargs shellcheck
+      - name: Links in the documentation
+        run: python3 ci/check_docs.py
+
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

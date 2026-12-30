@@ -29,6 +29,7 @@ start racy "$base" $((base + 10))
 "$bin" record --listen ":$proxy" --target "$racy" --sqlite-listen ":$((base + 10))" --out race.trace & rec=$!
 pids="$pids $rec"
 up "$base"; up "$proxy"
+# shellcheck disable=SC2016 # the ${} are JavaScript
 node -e '
 const call = (method, path, name) => fetch(process.argv[1] + path, { method, body: name && JSON.stringify({ name }) }).then(async (r) => (await r.text(), r.status));
 for (let i = 1; i <= 120; i++) {

@@ -46,4 +46,6 @@ demo/blog/run.sh ./hemostat   # needs node and docker; N+1 detection on a real P
 
 ## Numbers
 
-Performance claims in `README.md` come from `bench/run.mjs`. After a change to the record path, run it again and replace the table; do not edit figures by hand.
+Performance claims in `README.md` and `docs/benchmarks.md` come from `bench/run.mjs`. After a change to the record path, run it again and replace the tables; do not edit figures by hand.
+
+The logo and diagrams come from `assets/build.py`. Change the script, not the SVG files.

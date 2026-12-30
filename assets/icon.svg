@@ -1,4 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">H</text>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img"><title>Hemostat</title><rect width="64" height="64" rx="14" fill="#15161a"/><g transform="translate(13 13) scale(0.95)"><path fill="#f4f3f1" d="M2 0H8Q10 0 10 2V12H13.5Q15.6 12 14.6 13.8A8.8 8.8 0 0 0 14.6 26.2Q15.6 28 13.5 28H10V38Q10 40 8 40H2Q0 40 0 38V2Q0 0 2 0Z"/><path fill="#f4f3f1" transform="matrix(-1 0 0 1 40 0)" d="M2 0H8Q10 0 10 2V12H13.5Q15.6 12 14.6 13.8A8.8 8.8 0 0 0 14.6 26.2Q15.6 28 13.5 28H10V38Q10 40 8 40H2Q0 40 0 38V2Q0 0 2 0Z"/><circle cx="20" cy="20" r="6.4" fill="#ff5a52"/></g></svg>
