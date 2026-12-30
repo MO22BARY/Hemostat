@@ -1,0 +1,23 @@
+namespace hemostat.core
+
+priv fn redis_shape(name: str, first: str, argc: u64) -> str { normalize_redis(name, first, argc) ?? "none" }
+
+test "keys keep their leading words and nothing else" {
+    assert redis_shape("get", "user:42", 1) == "GET user:?"
+    assert redis_shape("HSET", "app:user:42:name", 3) == "HSET app:user:? ?"
+    assert redis_shape("GET", "a81bc81b-dead-4e5d-abff-90865d1e13b1", 1) == "GET ?"
+    assert redis_shape("SET", "hunter", 2) == "SET ? ?"
+    assert redis_shape("GET", "Xk:QzPwAb", 1) == "GET ?"
+    assert redis_shape("INCR", "", 1) == "INCR ?"
+    assert redis_shape("DBSIZE", "", 0) == "DBSIZE"
+    assert redis_shape("json.get", "doc:1", 2) == "JSON.GET doc:? ?"
+}
+
+test "passwords and scripts do not pass for keys" {
+    assert redis_shape("AUTH", "ada:hunter", 1) == "AUTH ?"
+    assert redis_shape("eval", "return:x", 4) == "EVAL ?"
+}
+
+test "what is not a command name has no shape" {
+    for bad in ["", "GET /", "\u{16}\u{3}", "4GET", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"] { assert normalize_redis(bad, "x", 1) is .None }
+}

@@ -1,0 +1,174 @@
+/// Delta debugging (`ddmin`) as a state machine: ask `next` for a sequence to try, run it however
+/// you like, and `report` whether the failure came back.
+///
+/// The answer is 1-minimal: taking any single request out of it makes the failure go away. That
+/// holds only if a sequence fails or passes the same way every time, which is why the runner
+/// resets the server between tries.
+namespace hemostat.core
+
+pub struct Shrinker {
+    /// The smallest failing sequence so far.
+    priv items: Vec<u64>
+    /// Guesses to try before the search starts.
+    priv hints: Vec<Vec<u64>>
+    /// How many parts `items` is cut into.
+    priv parts: u64 = 2
+    /// The next part to try, first alone and then left out.
+    priv at: u64 = 0
+    priv leaving_out: bool = false
+    /// Sequences already seen to pass.
+    priv passed: Set<Vec<u64>>
+    priv pending: Vec<u64> = []
+    priv tries: u64 = 0
+    priv done: bool = false
+}
+
+/// A search for the smallest failing part of `items`, which is known to fail as a whole. Each of
+/// `hints` is tried first and shortens the search when it fails too; a wrong hint costs one try.
+pub fn Shrinker.new(items: Vec<u64>, hints: Vec<Vec<u64>>) -> Shrinker {
+    let h: Vec<Vec<u64>> = []
+    for i in 0..hints.len() { h.push(hints[hints.len() - 1 - i].clone()) }
+    Shrinker { items: items.clone(), hints: h, passed: Set.new() }
+}
+
+/// The smallest failing sequence found so far.
+pub fn Shrinker.best(s: Shrinker) -> Vec<u64> { s.items.clone() }
+
+/// How many sequences have been handed out.
+pub fn Shrinker.tries(s: Shrinker) -> u64 { s.tries }
+
+/// The next sequence to try, or `None` when `best` is 1-minimal.
+pub fn Shrinker.next(mut s: Shrinker) -> Option<Vec<u64>> {
+    while !s.done {
+        let c = candidate(mut s)
+        if c is .Some(seq) && !seq.is_empty() && seq.len() < s.items.len() && !s.passed.contains(seq) {
+            s.pending = seq.clone()
+            s.tries += 1
+            return .Some(seq.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the sequence `next` returned failed the same way.
+pub fn Shrinker.report(mut s: Shrinker, reproduced: bool) {
+    let tried = std.mem.take(mut s.pending)
+    if !reproduced {
+        let _ = s.passed.insert(move tried)
+        return
+    }
+    // Leaving a part out keeps the cut as fine as it was; keeping only a part starts over.
+    s.parts = if s.leaving_out && s.parts > 2 { s.parts - 1 } else { 2 }
+    s.items = move tried
+    s.at = 0
+    s.leaving_out = false
+}
+
+/// The next cut in ddmin's order, moving the cursor past it.
+priv fn candidate(mut s: Shrinker) -> Option<Vec<u64>> {
+    if (try s.hints.pop()).ok() is .Some(h) { return .Some(h.clone()) }
+    let n = s.items.len()
+    if n < 2 {
+        s.done = true
+        return .None
+    }
+    let parts = std.num.min(s.parts, n)
+    if s.at < parts {
+        let from = n * s.at / parts
+        let to = n * (s.at + 1) / parts
+        s.at += 1
+        if !s.leaving_out { return .Some(s.items.slice(from, to)) }
+        let rest = s.items.slice(0, from)
+        for i in to..n { rest.push(s.items[i]) }
+        return .Some(rest)
+    }
+    s.at = 0
+    if !s.leaving_out {
+        s.leaving_out = true
+    } else if parts < n {
+        s.leaving_out = false
+        s.parts = std.num.min(parts * 2, n)
+    } else {
+        s.done = true
+    }
+    .None
+}
+
+/// Request `seq` and the earlier requests whose responses it seems to use: an id created by one
+/// call and sent by a later one. Only a hint for the shrinker, so a coincidence does no harm.
+pub fn dependency_closure(t: Trace, seq: u64) -> Vec<u64> {
+    // Every value a response returned, with the requests that returned it, oldest first.
+    let sources: Map<str, Vec<u64>> = Map.new()
+    for e in t.http {
+        if e.seq >= seq { continue }
+        for value in values_returned(e) {
+            let at = sources.ensure_default(value.clone())
+            sources.push_at(at, e.seq)
+        }
+    }
+    let need: Set<u64> = Set.new()
+    let _ = need.insert(seq)
+    for k in 0..t.http.len() {
+        let e = t.http[t.http.len() - 1 - k]
+        if !need.contains(e.seq) { continue }
+        for value in values_sent(e) {
+            // The latest earlier response holding the value is its likeliest source.
+            let from: Option<u64> = .None
+            if sources.get_view(value) is .Some(seqs) {
+                for s in seqs { if s < e.seq { from = .Some(s) } }
+            }
+            if from is .Some(s) { let _ = need.insert(s) }
+        }
+    }
+    [e.seq for e in t.http if need.contains(e.seq)]
+}
+
+/// Every request that names something `seq` names too: a cart created, emptied and paid for. Wider
+/// than `dependency_closure`, because a request can matter without answering anything, and one
+/// recorded later can matter when a chaos plan sends it earlier.
+pub fn same_subject(t: Trace, seq: u64) -> Vec<u64> {
+    let subject: Set<str> = Set.new()
+    for e in t.http { if e.seq == seq { for v in values_sent(e) { let _ = subject.insert(v.clone()) } } }
+    let keep = dependency_closure(t, seq)
+    for e in t.http {
+        if !keep.contains(e.seq) {
+            for v in values_sent(e) { if subject.contains(v) { keep.push(e.seq); break } }
+        }
+    }
+    keep.sort()
+    keep
+}
+
+priv fn values_sent(e: HttpEvent) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    for part in e.path.replace("?", "/").replace("&", "/").replace("=", "/").split("/") { note(part, false, mut out) }
+    if (try std.json.Value.parse_bytes(e.req_body)).ok() is .Some(v) { leaves(v, "", mut out) }
+    out.items()
+}
+
+priv fn values_returned(e: HttpEvent) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    if (try std.json.Value.parse_bytes(e.res_body)).ok() is .Some(v) { leaves(v, "", mut out) }
+    if header(e.res_headers, "location") is .Some(loc) {
+        for part in loc.split("/") { note(part, false, mut out) }
+    }
+    out.items()
+}
+
+priv fn leaves(v: std.json.Value, key: str, mut out: Set<str>) {
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() { leaves(values.get(i), keys.get(i), mut out) }
+        .List { items } => for i in 0..items.len() { leaves(items.get(i), key, mut out) }
+        .Str(s) => note(s, false, mut out)
+        // A bare number is only telling when its field says it is an id.
+        .Number(n) => note(n.text, !names_id(key), mut out)
+        _ => {}
+    }
+}
+
+/// Keeps values distinctive enough to link two requests.
+priv fn note(s: str, weak: bool, mut out: Set<str>) {
+    if s.is_empty() || s.len() > 200 || s == MASK { return }
+    let digits = is_number(s)
+    if (digits && !weak) || (!digits && s.len() >= 6) { let _ = out.insert(s.clone()) }
+}

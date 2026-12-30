@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: ci/setup-linux.sh
+      - run: blood check --all-errors
+      - run: blood lint
+      # The redactor proof and its mutation gates are among these tests.
+      - run: blood test
+
+  end-to-end:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: ci/setup-linux.sh
+      - run: blood build --release -o ../hemostat
+        working-directory: cli
+      - run: demo/run.sh ./hemostat
+      - run: demo/bookings/run.sh ./hemostat
+      - run: demo/blog/run.sh ./hemostat
+      - run: ci/replay_test.sh ./hemostat

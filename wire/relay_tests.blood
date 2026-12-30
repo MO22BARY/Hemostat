@@ -1,0 +1,177 @@
+/// The relay on a simulated network: no sockets, virtual time, and faults drawn from a tape.
+namespace hemostat.wire
+
+priv fn local(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+
+/// Turns the relay `n` times without letting an idle wait block.
+priv fn spin(mut r: Relay, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..n { r.turn(1_000_000)? }
+}
+
+/// Everything `fd` has right now.
+priv fn slurp(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    while receive_more(fd, mut b) {}
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn receive_more(fd: std.os.Fd, mut b: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    (std.sys.Net.recv_upto(fd, mut b, 4096) ?? 0) > 0
+}
+
+priv fn front(port: u16) -> RelayConfig { RelayConfig { http: .Some(Route { listen: local(port), target: local(9000) }) } }
+
+test "bytes pass through both ways and the exchange is recorded" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let server = std.sys.Net.listen(local(9000), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let r = Relay.open(front(8080), Recorder.new(RecorderOptions {}))?
+        defer r.close()
+        let client = std.sys.Net.connect(local(8080), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, "GET /a HTTP/1.1\r\n\r\n")?
+        spin(mut r, 6)?
+        let up = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move up)
+        assert slurp(up) == "GET /a HTTP/1.1\r\n\r\n"
+        std.sys.Net.send(up, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")?
+        spin(mut r, 6)?
+        assert slurp(client) == "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+        let (http, _) = r.drain()
+        assert http.len() == 1 && http[0].status == 200 && r.live() == 1
+    }
+}
+
+test "a dead target answers 502" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let r = Relay.open(front(8080), Recorder.new(RecorderOptions {}))?
+        defer r.close()
+        let client = std.sys.Net.connect(local(8080), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.send(client, "GET /a HTTP/1.1\r\n\r\n")?
+        spin(mut r, 6)?
+        assert slurp(client).starts_with("HTTP/1.1 502 ")
+        assert r.live() == 0 && r.troubles().1 == 1
+    }
+}
+
+test "hemostat's own requests reuse one connection and leave the log alone" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let r = Relay.open(RelayConfig {}, Recorder.new(RecorderOptions {}))?
+        defer r.close()
+        // Nobody listens: no answer, and no hang either.
+        let e = r.exchange(local(9000), b"GET / HTTP/1.1\r\n\r\n", 1_000_000_000)?
+        assert e.status == 0 && r.live() == 0
+        // A server that accepts and stays silent runs into the timeout.
+        let server = std.sys.Net.listen(local(9001), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        let f = r.exchange(local(9001), b"GET / HTTP/1.1\r\n\r\n", 5_000_000)?
+        assert f.status == 0 && r.live() == 0
+        let (http, _) = r.drain()
+        assert http.is_empty()
+    }
+}
+
+/// Sends `want` from one end and collects it at the other through a relay on a faulty network.
+priv fn carried(want: str, port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let server = std.sys.Net.listen(local(9000), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move server)
+    std.sys.Net.set_nonblocking(server, true)?
+    let r = Relay.open(front(port), Recorder.new(RecorderOptions {}))?
+    defer r.close()
+    let client = std.sys.Net.connect(local(port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(want)
+    let sent: u64 = 0
+    let up: Option<std.os.Fd> = .None
+    defer close_optional(move up)
+    let got = std.bytes.Bytes.new()
+    for _ in 0..4000u64 {
+        if sent < tx.len() { sent += std.sys.Net.send_from(client, tx, sent) ?? 0 }
+        r.turn(1_000_000)?
+        if up is .None {
+            match move try std.sys.Net.accept_nonblocking(server) {
+                .Ok(fd) => close_optional(move std.mem.replace(mut up, .Some(move fd)))
+                .Err(_) => {}
+            }
+        }
+        if up is .Some(fd) { let _ = receive_more(fd, mut got) }
+        if got.len() == tx.len() { break }
+    }
+    let (http, _) = r.drain()
+    std.text.from_utf8_lossy(got) == want && http.is_empty()
+}
+
+test "short reads, short writes and spurious EAGAIN lose nothing" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3 })
+        let body = ""
+        for i in 0..400u64 { body.push("line ${i + seed}\n") }
+        assert carried("POST /big HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n$body", 8080)?
+    }
+}
+
+test "launched requests are on the wire together and come back under their own numbers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let server = std.sys.Net.listen(local(9000), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let r = Relay.open(RelayConfig {}, Recorder.new(RecorderOptions {}))?
+        defer r.close()
+        let a = r.launch(local(9000), [], b"GET /a HTTP/1.1\r\n\r\n", 1_000_000_000)
+        let b = r.launch(local(9000), [], b"GET /b HTTP/1.1\r\n\r\n", 1_000_000_000)
+        let c = r.launch(local(9000), [], b"GET /c HTTP/1.1\r\n\r\n", 50_000_000)
+        spin(mut r, 6)?
+        let first = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move second)
+        assert slurp(first).starts_with("GET /a") && slurp(second).starts_with("GET /b")
+        // The later one is answered first.
+        std.sys.Net.send(second, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")?
+        let one = r.landed(1_000_000)?
+        assert [(e.seq, e.status) for e in one] == [(b, 201)]
+        std.sys.Net.send(first, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+        let two = r.landed(1_000_000)?
+        assert [(e.seq, e.status) for e in two] == [(a, 200)]
+        // The third is never answered and runs out of time.
+        let three = r.landed(1_000_000_000)?
+        assert [(e.seq, e.status) for e in three] == [(c, 0)] && r.live() == 0
+        // Nobody listens there.
+        let d = r.launch(local(9009), [], b"GET /d HTTP/1.1\r\n\r\n", 1_000_000_000)
+        let four = r.landed(1_000_000_000)?
+        assert [(e.seq, e.status) for e in four] == [(d, 0)] && r.troubles().1 == 1
+    }
+}
+
+test "a statement reported before the answer finds its request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let server = std.sys.Net.listen(local(9000), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let config = front(8080)
+        config.feed = .Some(local(5480))
+        let r = Relay.open(config, Recorder.new(RecorderOptions {}))?
+        defer r.close()
+        let client = std.sys.Net.connect(local(8080), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, "GET /a HTTP/1.1\r\n\r\n")?
+        spin(mut r, 6)?
+        let up = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move up)
+        // The application connects, reports and answers before the relay looks again.
+        let feed = std.sys.Net.connect(local(5480), .None)?
+        std.sys.Net.send(feed, "{\"sql\":\"SELECT 1\"}\n") ?? ()
+        std.sys.Net.close_quiet(move feed)
+        std.sys.Net.send(up, "HTTP/1.1 204 No Content\r\n\r\n")?
+        spin(mut r, 6)?
+        let (http, sql) = r.drain()
+        assert http.len() == 1 && sql.len() == 1 && sql[0].parent == .Some(http[0].seq)
+        assert r.live() == 1
+    }
+}

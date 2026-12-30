@@ -1,0 +1,31 @@
+# Copy to .github/workflows/ in your own repository. It starts the pull request's build, sends it the
+# traffic you recorded, and fails the check when an answer changed.
+name: hemostat
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Replace these with your own way to start the server. Point it at stand-ins, not at
+      # production services: replaying sends every recorded POST and DELETE again.
+      - run: npm ci
+      - run: npm start &
+        env:
+          PORT: 3000
+
+      - uses: MO22BARY/hemostat@v0.1.0
+        with:
+          # From `hemostat record`, committed to the repository. Secrets are masked at recording.
+          trace: tests/session.trace
+          target: http://127.0.0.1:3000
+          ignore-fields: id,created_at
+          # Credentials in the trace are masked, so give the test server a working one:
+          # headers: |
+          #   Authorization: Bearer ${{ secrets.TEST_API_TOKEN }}

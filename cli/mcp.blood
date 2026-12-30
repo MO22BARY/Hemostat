@@ -1,0 +1,201 @@
+/// Hemostat for AI agents: the same operations as the command line, as MCP tools over stdio.
+/// Runs stay in memory so an agent can ask about one request after it has seen the summary.
+namespace hemostat.cli
+
+/// Runs remembered for `inspect_diff`.
+const RUNS_KEPT: u64 = 20
+/// Longest body shown for one side of an exchange.
+const BODY_SHOWN: u64 = 8000
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListTracesArgs { directory: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReplayTraceArgs {
+    trace_path: str
+    target_url: str
+    ignore_fields: Option<Vec<str>>
+    headers: Option<Vec<str>>
+    compare_latency: Option<bool>
+    overlap: Option<bool>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ShrinkFailureArgs {
+    trace_path: str
+    target_url: str
+    match_status: Option<u64>
+    reset_url: Option<str>
+    overlap: Option<bool>
+    headers: Option<Vec<str>>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InspectDiffArgs { run_id: str, seq_id: u64 }
+
+/// A finished run, kept whole.
+struct Run { id: str, trace: hemostat.core.Trace, replayed: Replayed, findings: Vec<hemostat.core.Finding> }
+
+priv fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let reads = mcp.Tool.Annotations { read_only_hint: .Some(true) }
+    let sends = mcp.Tool.Annotations { read_only_hint: .Some(false), open_world_hint: .Some(true) }
+    [
+        mcp.Tool.new("list_traces", "List the .trace recordings in a directory (default: the current one) with their request and SQL statement counts.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"directory":{"type":"string"}},"additionalProperties":false}"#)?).with_annotations(reads.clone()),
+        mcp.Tool.new("replay_trace", "Send every request of a recording to a running server and report what changed: statuses, headers, JSON fields, N+1 queries and latency. The requests are real, so point it at a test server. Returns a run_id for inspect_diff.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"trace_path":{"type":"string"},"target_url":{"type":"string","description":"http://host:port of the build under test"},"ignore_fields":{"type":"array","items":{"type":"string"},"description":"Field names or JSON paths to leave out, such as timestamp or $.meta.id"},"headers":{"type":"array","items":{"type":"string"},"description":"Name: value pairs replacing recorded headers"},"compare_latency":{"type":"boolean","description":"Default false"},"overlap":{"type":"boolean","description":"Send requests at the same time where the recorded ones overlapped, for failures that need a race (default false)"}},"required":["trace_path","target_url"],"additionalProperties":false}"#)?).with_annotations(sends.clone()),
+        mcp.Tool.new("shrink_failure", "Find the fewest recorded requests that still make the server fail, save them as a new trace and list them. Pass reset_url if the server can clear its state; without it, leftover state can spoil the search.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"trace_path":{"type":"string"},"target_url":{"type":"string"},"match_status":{"type":"integer","minimum":0,"description":"Status that counts as the failure (default 500; 0 means no answer)"},"reset_url":{"type":"string","description":"POSTed before every try"},"overlap":{"type":"boolean","description":"Send requests at the same time where the recorded ones overlapped, for failures that need a race (default false)"},"headers":{"type":"array","items":{"type":"string"}}},"required":["trace_path","target_url"],"additionalProperties":false}"#)?).with_annotations(sends),
+        mcp.Tool.new("inspect_diff", "Show one request of an earlier replay_trace or shrink_failure run in full: what was recorded, what came back, the SQL on both sides, and the differences.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"run_id":{"type":"string"},"seq_id":{"type":"integer","minimum":1}},"required":["run_id","seq_id"],"additionalProperties":false}"#)?).with_annotations(reads),
+    ]
+}
+
+/// Serves until the client closes stdin.
+pub fn serve_mcp() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Process } fails { mcp.Error, mcp.stdio.Error } {
+    let catalog = mcp.Catalog.new(tools: tools()?)?
+    let session = mcp.Session.new(mcp.Session.Config.new("hemostat", "0.1.0"), move catalog)?
+    let runner = mcp.stdio.Runner.new()
+    let runs: Vec<Run> = []
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let out = match try call_tool(call, mut runs) {
+                    .Ok(text) => mcp.Tool.Result.text(move text),
+                    .Err(e) => mcp.Tool.Result.error(e.message),
+                }
+                let _ = session.reply_tool(call.id, move out)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn args_of<T: std.Json>(call: mcp.Tool.Call) -> T fails { hemostat.store.Failure } {
+    try { call.decode<T>()? } catch { bad => fail hemostat.store.Failure { message: bad.format() } }
+}
+
+priv fn call_tool(call: mcp.Tool.Call, mut runs: Vec<Run>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Process } fails { hemostat.store.Failure } {
+    if call.name == "list_traces" { return list_traces(args_of<ListTracesArgs>(call)?)? }
+    if call.name == "replay_trace" { return replay_tool(args_of<ReplayTraceArgs>(call)?, mut runs)? }
+    if call.name == "shrink_failure" { return shrink_tool(args_of<ShrinkFailureArgs>(call)?, mut runs)? }
+    if call.name == "inspect_diff" {
+        let a = args_of<InspectDiffArgs>(call)?
+        for r in runs { if r.id == a.run_id { return inspect(r, a.seq_id)? } }
+        fail hemostat.store.Failure { message: "no run ${a.run_id} in this session; replay_trace returns the id to use" }
+    }
+    fail hemostat.store.Failure { message: "no tool called ${call.name}" }
+}
+
+priv fn list_traces(a: ListTracesArgs) -> str needs { std.sys.Fs } fails { hemostat.store.Failure } {
+    let dir = a.directory ?? "."
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail hemostat.store.Failure { message: "cannot read $dir: $e" } }
+    let names: Vec<str> = [e.name.clone() for e in entries if e.name.ends_with(".trace")]
+    names.sort()
+    if names.is_empty() { return "no .trace files in $dir" }
+    let out = ""
+    for n in names {
+        let path = if dir == "." { n.clone() } else { "$dir/$n" }
+        match try hemostat.store.trace_counts(path) {
+            .Ok(c) => out.push("$path: ${hemostat.core.count(c.http, "request")}, ${hemostat.core.count(c.sql, "statement")}, ${c.failed} answered 5xx, recorded from ${c.target}\n")
+            .Err(e) => out.push("$path: ${e.message}\n")
+        }
+    }
+    out
+}
+
+priv fn sender(url: str, headers: Option<Vec<str>>) -> Sender needs { std.sys.Dns } fails { hemostat.store.Failure } {
+    Sender { target: parse_target(url)?, headers: parse_headers(headers ?? [])?, timeout_ns: 30_000_000_000, db: Databases {} }
+}
+
+priv fn keep(mut runs: Vec<Run>, move r: Run) {
+    if runs.len() >= RUNS_KEPT { let _oldest = (try runs.remove(0)).ok() }
+    runs.push(move r)
+}
+
+priv fn replay_tool(a: ReplayTraceArgs, mut runs: Vec<Run>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random } fails { hemostat.store.Failure } {
+    let t = hemostat.store.load_trace(a.trace_path)?
+    let r = run_live(sender(a.target_url, a.headers)?, t, pace(a.overlap ?? false, t.session.chaos)?)?
+    let findings = compare(t, r, hemostat.core.DiffOptions { ignore_fields: a.ignore_fields.clone() ?? [] }, a.compare_latency ?? false)
+    let id = fresh_id()
+    let text = report_text(build_report(t, r, findings.clone(), id, a.trace_path, a.target_url, t.session.chaos))
+    keep(mut runs, Run { id: id.clone(), trace: move t, replayed: move r, findings: move findings })
+    "run_id: $id\n$text"
+}
+
+priv fn shrink_tool(a: ShrinkFailureArgs, mut runs: Vec<Run>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Process } fails { hemostat.store.Failure } {
+    let t = hemostat.store.load_trace(a.trace_path)?
+    let s = sender(a.target_url, a.headers)?
+    let overlap = a.overlap ?? false
+    let reset = Reset { url: a.reset_url.clone(), cmd: .None }
+    let small = shrink_live(s, t, pace(overlap, t.session.chaos)?, Search { status: a.match_status ?? 500, attempts: attempts(overlap, .None), confirm: 3 }, reset, { _ => })?
+    let id = fresh_id()
+    let stem = if a.trace_path.ends_with(".trace") { a.trace_path[0..a.trace_path.len() - 6].clone() } else { a.trace_path.clone() }
+    let path = "$stem.min-$id.trace"
+    hemostat.store.save_trace(path, small.trace, false)?
+    let out = "run_id: $id\n${name_of(small.symptom)}\n${hemostat.core.count(small.before, "request")} reduced to ${small.trace.http.len()} in ${small.tries} runs, saved to $path\n"
+    for e in small.trace.http {
+        out.push("\n#${e.seq} ${e.method} ${e.path}\n")
+        if !e.req_body.is_empty() { out.push("${shown_body(e.req_body)}\n") }
+    }
+    keep(mut runs, Run { id, trace: small.trace.clone(), replayed: small.last.clone(), findings: compare(small.trace, small.last, hemostat.core.DiffOptions {}, false) })
+    out
+}
+
+priv fn inspect(r: Run, seq: u64) -> str fails { hemostat.store.Failure } {
+    let out = ""
+    for e in r.trace.http {
+        if e.seq != seq { continue }
+        out.push("#$seq ${e.method} ${e.path}\n${headers_text(e.req_headers)}")
+        if !e.req_body.is_empty() { out.push("\n${shown_body(e.req_body)}\n") }
+        out.push("\n--- recorded answer ---\n${answer_text(e)}${sql_text(r.trace.sql, seq)}")
+    }
+    if out.is_empty() { fail hemostat.store.Failure { message: "run ${r.id} has no request $seq" } }
+    let sent = false
+    for e in r.replayed.live {
+        if e.seq != seq { continue }
+        sent = true
+        out.push("\n--- live answer ---\n${answer_text(e)}")
+    }
+    out.push(if sent { sql_text(r.replayed.sql, seq) } else { "\nnot sent in this run\n" })
+    out.push("\n--- differences ---\n")
+    let found = false
+    for f in r.findings {
+        if f.seq == Option.Some(seq) {
+            found = true
+            out.push("${finding_text(f)}\n")
+        }
+    }
+    if !found { out.push("none\n") }
+    out
+}
+
+priv fn headers_text(hs: Vec<hemostat.core.Header>) -> str {
+    let out = ""
+    for h in hs { out.push("${h.name}: ${h.value}\n") }
+    out
+}
+
+priv fn answer_text(e: hemostat.core.HttpEvent) -> str {
+    if e.status == 0 { return "no answer after ${e.duration_us} us\n" }
+    "${e.status} in ${e.duration_us} us\n${headers_text(e.res_headers)}\n${shown_body(e.res_body)}\n"
+}
+
+priv fn sql_text(events: Vec<hemostat.core.SqlEvent>, seq: u64) -> str {
+    let out = ""
+    for q in events {
+        if q.parent == Option.Some(seq) { out.push("sql ${q.duration_us} us, ${q.rows_affected} rows: ${q.query}\n") }
+    }
+    out
+}
+
+priv fn shown_body(body: Vec<u8>) -> str {
+    let s = std.text.from_utf8_lossy(body)
+    if s.len() <= BODY_SHOWN { return s }
+    let end = s.floor_char_boundary(BODY_SHOWN)
+    "${s[0..end]}... (${body.len()} bytes)"
+}

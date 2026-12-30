@@ -1,0 +1,291 @@
+/// Reads both directions of an HTTP/1.1 connection as the bytes pass and hands whole exchanges to
+/// the recorder. It never changes a byte, so keep-alive, pipelining, streaming and upgrades work
+/// as if it were not there. When it meets something it cannot parse it stops looking.
+namespace hemostat.wire
+
+const MAX_HEAD: u64 = 64 * 1024
+
+@derive(Copy, Eq, Show)
+enum Phase {
+    Head
+    Fixed { left: u64 }
+    ChunkSize
+    ChunkData { left: u64 }
+    ChunkEnd
+    Trailer
+    /// A response body that ends with the connection.
+    ToEof
+    /// No longer HTTP: upgraded, or beyond this parser.
+    Opaque
+}
+
+@derive(Copy)
+enum Step { More, Head, Done, Bad }
+
+/// One direction.
+struct Half {
+    phase: Phase = .Head
+    /// The head, chunk-size line or trailer line being read.
+    line: Vec<u8> = []
+    start: str = ""
+    headers: Vec<hemostat.core.Header> = []
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body_len: u64 = 0
+}
+
+struct Pending {
+    event: hemostat.core.HttpEvent
+    /// Why the request body is incomplete, once its end is known; empty when it is whole.
+    cut: str = "request unfinished"
+}
+
+pub struct HttpTap {
+    priv up: Half = Half {}
+    priv down: Half = Half {}
+    /// Requests waiting for an answer, oldest first.
+    priv open: Vec<Pending> = []
+    /// Whether the oldest open request has its response head.
+    priv answering: bool = false
+}
+
+pub fn HttpTap.new() -> HttpTap { HttpTap {} }
+
+/// Bytes from the client.
+pub fn HttpTap.client(mut t: HttpTap, bytes: [u8], now_us: u64, mut log: Recorder) {
+    let at: u64 = 0
+    while at < bytes.len() && !(t.up.phase is .Opaque) {
+        match advance(mut t.up, bytes, mut at, log.max_body()) {
+            .More => {}
+            .Bad => give_up(mut t, now_us, mut log)
+            .Head => {
+                let parts = t.up.start.split(" ")
+                if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") { give_up(mut t, now_us, mut log); return }
+                let headers = std.mem.take(mut t.up.headers)
+                let next = framing(headers)
+                let seq = log.begin(headers)
+                t.open.push(Pending { event: hemostat.core.HttpEvent {
+                    seq, start_us: now_us, method: parts[0].clone(), path: origin_form(parts[1]), req_headers: move headers,
+                } })
+                if next is .Some(p) { t.up.phase = p } else { give_up(mut t, now_us, mut log); return }
+                if t.up.phase is .Fixed { left: 0 } { request_done(mut t) }
+            }
+            .Done => request_done(mut t)
+        }
+    }
+}
+
+priv fn request_done(mut t: HttpTap) {
+    let cut = over_cap(t.up)
+    let body = std.bytes.Bytes.into_vec(std.mem.replace(mut t.up.body, std.bytes.Bytes.new()))
+    t.up = Half {}
+    if t.open.len() > 0 {
+        let last = t.open.len() - 1
+        t.open[last].cut = move cut
+        t.open[last].event.req_body = move body
+    }
+}
+
+/// Bytes from the server.
+pub fn HttpTap.server(mut t: HttpTap, bytes: [u8], now_us: u64, mut log: Recorder) {
+    let at: u64 = 0
+    while at < bytes.len() && !(t.down.phase is .Opaque) {
+        match advance(mut t.down, bytes, mut at, log.max_body()) {
+            .More => {}
+            .Bad => give_up(mut t, now_us, mut log)
+            .Done => response_done(mut t, "", now_us, mut log)
+            .Head => {
+                let parts = t.down.start.split(" ")
+                let status = if parts.len() >= 2 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+                if t.open.is_empty() || status < 100 || !parts[0].starts_with("HTTP/1.") { give_up(mut t, now_us, mut log); return }
+                let headers = std.mem.take(mut t.down.headers)
+                if status < 200 && status != 101 {
+                    // An interim answer such as `100 Continue`: the real one follows.
+                    t.down = Half {}
+                    continue
+                }
+                let method = t.open[0].event.method.clone()
+                let bare = method == "HEAD" || status == 204 || status == 304
+                let tunnel = status == 101 || (method == "CONNECT" && status < 300)
+                let sized = hemostat.core.header(headers, "content-length") is .Some(_) || hemostat.core.header(headers, "transfer-encoding") is .Some(_)
+                let next = framing(headers)
+                t.open[0].event.status = status
+                t.open[0].event.res_headers = move headers
+                t.answering = true
+                if tunnel {
+                    response_done(mut t, "", now_us, mut log)
+                    t.up.phase = .Opaque
+                    t.down.phase = .Opaque
+                } else if bare {
+                    response_done(mut t, "", now_us, mut log)
+                } else if !sized {
+                    t.down.phase = .ToEof
+                } else if next is .Some(p) {
+                    t.down.phase = p
+                    if p is .Fixed { left: 0 } { response_done(mut t, "", now_us, mut log) }
+                } else {
+                    give_up(mut t, now_us, mut log)
+                }
+            }
+        }
+    }
+}
+
+/// The connection is gone. A body that ran to the end of the stream is complete; anything else
+/// still open was never fully answered.
+pub fn HttpTap.closed(mut t: HttpTap, now_us: u64, mut log: Recorder) {
+    if t.down.phase is .ToEof { response_done(mut t, "", now_us, mut log) }
+    else if t.answering { response_done(mut t, "connection closed mid-body", now_us, mut log) }
+    while !t.open.is_empty() { response_done(mut t, "", now_us, mut log) }
+}
+
+/// Whether every request so far has been answered.
+pub fn HttpTap.is_idle(t: HttpTap) -> bool { t.open.is_empty() }
+
+/// Whether any byte of an answer has come for the oldest open request.
+pub fn HttpTap.is_answering(t: HttpTap) -> bool { t.answering || !t.down.line.is_empty() }
+
+priv fn response_done(mut t: HttpTap, cut: str, now_us: u64, mut log: Recorder) {
+    let why = if cut.is_empty() { over_cap(t.down) } else { cut.clone() }
+    let body = std.bytes.Bytes.into_vec(std.mem.replace(mut t.down.body, std.bytes.Bytes.new()))
+    t.down = Half {}
+    t.answering = false
+    let first = (try t.open.remove(0)).ok()
+    if first is .Some(p) {
+        let e = p.event.clone()
+        e.duration_us = now_us - e.start_us
+        e.res_body = move body
+        log.finish(move e, p.cut, why)
+    }
+}
+
+/// Stops parsing. What was open is filed as unanswered rather than lost.
+priv fn give_up(mut t: HttpTap, now_us: u64, mut log: Recorder) {
+    log.unparsed += 1
+    while !t.open.is_empty() { response_done(mut t, "unparseable", now_us, mut log) }
+    t.up = Half { phase: .Opaque }
+    t.down = Half { phase: .Opaque }
+}
+
+priv fn over_cap(h: Half) -> str {
+    if h.body_len > h.body.len() { "${h.body_len} bytes, over the limit" } else { "" }
+}
+
+/// How the body after `headers` ends, or `None` when the headers do not make sense.
+priv fn framing(headers: Vec<hemostat.core.Header>) -> Option<Phase> {
+    if hemostat.core.header(headers, "transfer-encoding") is .Some(te) {
+        return if std.text.ascii_lower_str(te).trim().ends_with("chunked") { .Some(.ChunkSize) } else { .None }
+    }
+    if hemostat.core.header(headers, "content-length") is .Some(n) {
+        let left = (try std.num.parse_u64(n.trim())).ok()
+        return if left is .Some(k) { .Some(.Fixed { left: k }) } else { .None }
+    }
+    .Some(.Fixed { left: 0 })
+}
+
+/// `/path?query` from any request target.
+priv fn origin_form(target: str) -> str {
+    if !target.starts_with("http://") && !target.starts_with("https://") { return target.clone() }
+    let rest = target[(target.find("://") ?? 0) + 3..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    if slash == rest.len() { "/" } else { rest[slash..].clone() }
+}
+
+/// Moves `h` to its next event, taking bytes from `at` on.
+priv fn advance(mut h: Half, bytes: [u8], mut at: u64, cap: u64) -> Step {
+    while at < bytes.len() {
+        match h.phase {
+            .Head => {
+                let b = bytes[at]
+                at += 1
+                if h.line.is_empty() && (b == '\r' || b == '\n') { continue }
+                h.line.push(b)
+                let n = h.line.len()
+                if b == '\n' && ((n >= 2 && h.line[n - 2] == '\n') || (n >= 4 && h.line[n - 2] == '\r' && h.line[n - 3] == '\n')) {
+                    return if parse_head(mut h) { .Head } else { .Bad }
+                }
+                if n > MAX_HEAD { return .Bad }
+            }
+            .Fixed { left } => {
+                let n = std.num.min(left, bytes.len() - at)
+                keep(mut h, bytes[at..at + n], cap)
+                at += n
+                h.phase = .Fixed { left: left - n }
+                if left == n { return .Done }
+            }
+            .ToEof => {
+                keep(mut h, bytes[at..], cap)
+                at = bytes.len()
+            }
+            .ChunkData { left } => {
+                let n = std.num.min(left, bytes.len() - at)
+                keep(mut h, bytes[at..at + n], cap)
+                at += n
+                h.phase = if left == n { .ChunkEnd } else { .ChunkData { left: left - n } }
+            }
+            .ChunkSize | .ChunkEnd | .Trailer => {
+                let b = bytes[at]
+                at += 1
+                if b != '\n' {
+                    h.line.push(b)
+                    if h.line.len() > MAX_HEAD { return .Bad }
+                    continue
+                }
+                let line = std.mem.take(mut h.line)
+                if line.len() > 0 && line[line.len() - 1] == '\r' { line.truncate(line.len() - 1) }
+                if h.phase is .ChunkEnd {
+                    if !line.is_empty() { return .Bad }
+                    h.phase = .ChunkSize
+                } else if h.phase is .Trailer {
+                    if line.is_empty() { return .Done }
+                } else {
+                    let .Some(size) = chunk_size(line) else { return .Bad }
+                    h.phase = if size == 0 { .Trailer } else { .ChunkData { left: size } }
+                }
+            }
+            .Opaque => at = bytes.len()
+        }
+    }
+    .More
+}
+
+/// Counts body bytes, keeping them only while the whole still fits: a partial body is no use.
+priv fn keep(mut h: Half, bytes: [u8], cap: u64) {
+    h.body_len += bytes.len()
+    if h.body_len > cap { h.body.clear() } else { h.body.push_bytes(bytes) }
+}
+
+priv fn chunk_size(line: Vec<u8>) -> Option<u64> {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for b in line {
+        if b == ';' || b == ' ' { break }
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        digits += 1
+        if digits > 15 { return .None }
+        n = n * 16 + d.to_u64()
+    }
+    if digits == 0 { .None } else { .Some(n) }
+}
+
+priv fn parse_head(mut h: Half) -> bool {
+    let text = std.text.from_utf8_lossy(h.line)
+    h.line = []
+    let first = true
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if first {
+            h.start = move line
+            first = false
+        } else if !line.is_empty() {
+            let colon = line.find(":") ?? 0
+            if colon == 0 { return false }
+            let name = line[0..colon].clone()
+            let rest = line[colon + 1..].clone()
+            h.headers.push(hemostat.core.Header { name: move name, value: rest.trim().clone() })
+        }
+    }
+    true
+}

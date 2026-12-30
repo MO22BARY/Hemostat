@@ -1,0 +1,591 @@
+/// One thread, one readiness queue, any number of connections. Bytes are forwarded as they arrive
+/// and only then shown to a tap, so requests that overlapped in production still overlap here. A
+/// proxy that answered one request at a time would hide the races Hemostat is meant to record.
+namespace hemostat.wire
+
+/// Bytes read per wake-up, and how many may wait for a slow peer before its sender is paused.
+const READ_CHUNK: u64 = 65536
+const HIGH_WATER: u64 = 262144
+
+/// Tokens below this are listeners; connection `i` owns the next two after `2i` (client, server).
+const LISTENERS: u64 = 4
+
+@derive(Copy)
+pub struct Route { pub listen: std.sys.SocketAddr, pub target: std.sys.SocketAddr }
+
+pub struct RelayConfig {
+    pub http: Option<Route> = .None
+    pub pg: Option<Route> = .None
+    pub redis: Option<Route> = .None
+    /// Where applications report the statements of an embedded database.
+    pub feed: Option<std.sys.SocketAddr> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Speaks { Http, Pg, Redis, Feed }
+
+linear struct Listener { fd: std.os.Fd, speaks: Speaks, target: std.sys.SocketAddr }
+
+/// What `turn` knows about one descriptor's registration.
+@derive(Copy)
+struct Watch { on: bool = false, read: bool = false, write: bool = false }
+
+struct Flow {
+    speaks: Speaks
+    /// Only the tap for `speaks` is ever fed.
+    http: HttpTap = HttpTap.new()
+    pg: PgTap = PgTap.new()
+    redis: RedisTap = RedisTap.new()
+    feed: FeedTap = FeedTap.new()
+    /// Hemostat itself is the client.
+    own: bool = false
+    to_server: std.bytes.Bytes = std.bytes.Bytes.new()
+    to_client: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent_server: u64 = 0
+    sent_client: u64 = 0
+    connecting: bool = true
+    client_eof: bool = false
+    server_eof: bool = false
+    /// Our side toward the server is shut, after the client finished and everything was sent.
+    half_closed: bool = false
+    dead: bool = false
+    client_watch: Watch = Watch {}
+    server_watch: Watch = Watch {}
+}
+
+/// A client socket and its server socket. `client` is absent when Hemostat itself is the client,
+/// and for a feed, where `server` is the application.
+linear struct Link { client: Option<std.os.Fd>, server: std.os.Fd, flow: Flow }
+
+/// One of several requests of Hemostat's own on the wire at the same time.
+@derive(Copy)
+struct Flight {
+    /// `None` when no connection could be started.
+    slot: Option<u64>
+    /// Its number in `own_log`, and the one the caller knows it by.
+    seq: u64
+    ticket: u64
+    start_us: u64
+    deadline_ns: u64
+}
+
+pub linear struct Relay {
+    priv poller: std.sys.Poller
+    priv listeners: Vec<Listener>
+    priv links: Vec<Option<Link>>
+    priv events: Vec<std.sys.PollEvent>
+    priv epoch_ns: u64
+    /// The slot of Hemostat's own client connection, kept open between exchanges.
+    priv own: Option<u64>
+    priv flights: Vec<Flight>
+    priv log: Recorder
+    /// Answers to Hemostat's own requests, kept apart and unredacted: a replay needs the live
+    /// cookies and ids to build its next request.
+    priv own_log: Recorder
+    priv dial_failures: u64
+    priv scratch: std.bytes.Bytes
+    /// Slots touched in this turn.
+    priv dirty: Vec<u64>
+}
+
+/// Binds the listeners. Nothing is accepted until `turn`.
+pub fn Relay.open(config: RelayConfig, move log: Recorder) -> Relay needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    let listeners = Vec.new_linear<Listener>()
+    errdefer close_listeners(move listeners)
+    let feed: Option<Route> = if config.feed is .Some(at) { .Some(Route { listen: at, target: at }) } else { .None }
+    for (speaks, route) in [(Speaks.Http, config.http), (Speaks.Pg, config.pg), (Speaks.Redis, config.redis), (Speaks.Feed, feed)] {
+        if route is .Some(way) { listeners.push_linear(listen_on(mut poller, way, speaks, listeners.len())?) }
+    }
+    Relay {
+        poller: move poller, listeners: move listeners,
+        links: Vec.new_linear<Option<Link>>(), events: [], epoch_ns: std.sys.Clock.now(), own: .None, flights: [],
+        own_log: Recorder.new(RecorderOptions { redact: false, max_body: log.max_body() }),
+        log: move log, dial_failures: 0, scratch: std.bytes.Bytes.with_capacity(READ_CHUNK), dirty: [],
+    }
+}
+
+priv fn close_listeners(move all: Vec<Listener>) needs { std.sys.Net } {
+    Vec.drain_with(move all) { move l =>
+        let Listener { fd, speaks: _, target: _ } = move l
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? () }
+
+priv fn close_optional(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd {
+        .Some(f) => std.sys.Net.close_quiet(move f)
+        .None => {}
+    }
+}
+
+priv fn listen_on(mut p: std.sys.Poller, way: Route, speaks: Speaks, token: u64) -> Listener needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(way.listen, std.sys.ListenOptions { backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+    Listener { fd: move fd, speaks, target: way.target }
+}
+
+/// The port the listener for `speaks` got, for a caller that asked for port 0; 0 without one.
+pub fn Relay.port(r: Relay, speaks: Speaks) -> u16 needs { std.sys.Net } {
+    for i in 0..r.listeners.len() {
+        if r.listeners[i].speaks == speaks { return std.sys.Net.local_port(r.listeners[i].fd) ?? 0 }
+    }
+    0
+}
+
+pub fn Relay.now_us(r: Relay) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - r.epoch_ns) / 1000 }
+
+/// Takes the exchanges and statements finished since the last call.
+pub fn Relay.drain(mut r: Relay) -> (Vec<hemostat.core.HttpEvent>, Vec<hemostat.core.SqlEvent>) {
+    (r.log.take(), std.mem.take(mut r.log.sql))
+}
+
+/// `drain` without the cleaning, for a caller that does it on another thread.
+pub fn Relay.drain_raw(mut r: Relay) -> (Vec<RawEvent>, Vec<hemostat.core.SqlEvent>) {
+    (std.mem.take(mut r.log.raw), std.mem.take(mut r.log.sql))
+}
+
+/// Connections whose bytes were relayed but not understood, and servers that did not answer.
+pub fn Relay.troubles(r: Relay) -> (u64, u64) { (r.log.unparsed, r.dial_failures) }
+
+pub fn Relay.live(r: Relay) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.links.len() { if r.links[i] is .Some(_) { n += 1 } }
+    n
+}
+
+/// Waits up to `timeout_ns` for something to do, then does all of it.
+pub fn Relay.turn(mut r: Relay, timeout_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut r.poller, mut r.events, .Some(timeout_ns))?
+    let now = r.now_us()
+    // Feeds go first. An application reports a statement before it answers the request that ran it,
+    // and in the other order the statement would find its request already closed.
+    for k in 0..r.events.len() { if is_feed(r, r.events[k].token.raw) { handle(mut r, r.events[k], now) } }
+    for k in 0..r.events.len() { if !is_feed(r, r.events[k].token.raw) { handle(mut r, r.events[k], now) } }
+    reap(mut r, now)
+}
+
+/// Whether `token` belongs to a feed or to the listener for them.
+priv fn is_feed(r: Relay, token: u64) -> bool {
+    if token < LISTENERS { return r.listeners[token].speaks == .Feed }
+    let slot = (token - LISTENERS) / 2
+    if slot >= r.links.len() { return false }
+    if r.links[slot] is .Some(link) { link.flow.speaks == .Feed } else { false }
+}
+
+priv fn handle(mut r: Relay, e: std.sys.PollEvent, now_us: u64) needs { std.sys.Net, std.sys.Poll } {
+    let token = e.token.raw
+    if token < LISTENERS {
+        accept_all(mut r, token, now_us)
+        return
+    }
+    let slot = (token - LISTENERS) / 2
+    if slot >= r.links.len() { return }
+    let is_client = token % 2 == 0
+    let ready = e.readable || e.hangup || e.error
+    if r.links[slot] is .Some(_) {
+        step_link(mut r, slot, is_client && ready, !is_client && ready, !is_client && (e.writable || e.error || e.hangup), now_us)
+    }
+}
+
+/// Accepts every waiting client and dials its server. A feed has no server to dial.
+priv fn accept_all(mut r: Relay, at: u64, now_us: u64) needs { std.sys.Net, std.sys.Poll } {
+    let speaks = r.listeners[at].speaks
+    let target = r.listeners[at].target
+    while true {
+        match move try std.sys.Net.accept_nonblocking(r.listeners[at].fd) {
+            .Ok(fd) => if speaks == .Feed {
+                let slot = seat(mut r, Link { client: .None, server: move fd, flow: Flow { speaks, connecting: false } })
+                step_link(mut r, slot, false, true, false, now_us)
+            } else { let _ = dial(mut r, .Some(move fd), target, speaks) }
+            .Err(_) => return
+        }
+    }
+}
+
+/// Starts a connection to `target` for `client` and gives the pair a slot.
+priv fn dial(mut r: Relay, move client: Option<std.os.Fd>, target: std.sys.SocketAddr, speaks: Speaks) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let flow = Flow { speaks, own: client is .None }
+    match move try std.sys.Net.connect_start(target) {
+        .Ok(started) => {
+            let (server, connecting) = match move started {
+                .Connected { fd } => (move fd, false)
+                .InProgress { fd } => (move fd, true)
+            }
+            flow.connecting = connecting
+            .Some(seat(mut r, Link { client: move client, server: move server, flow: move flow }))
+        }
+        .Err(_) => {
+            r.dial_failures += 1
+            if client is .Some(fd) && speaks == .Http { std.sys.Net.send(fd, std.bytes.of_str(BAD_GATEWAY)) ?? () }
+            close_optional(move client)
+            .None
+        }
+    }
+}
+
+/// Gives a new connection the first free slot.
+priv fn seat(mut r: Relay, move link: Link) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let slot = r.links.len()
+    for i in 0..r.links.len() { if r.links[i] is .None { slot = i; break } }
+    if slot == r.links.len() { r.links.push_linear(Option.None) }
+    put_link(mut r, slot, move link)
+    rewatch(mut r, slot)
+    slot
+}
+
+/// Puts a connection back in its (empty) slot.
+priv fn put_link(mut r: Relay, slot: u64, move k: Link) needs { std.sys.Net } {
+    match move std.mem.replace(mut r.links[slot], .Some(move k)) {
+        .Some(old) => close_link(move old)
+        .None => {}
+    }
+}
+
+const BAD_GATEWAY: str = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 37\r\nConnection: close\r\n\r\nhemostat: the target did not answer.\n"
+
+/// Runs one connection as far as it goes without waiting.
+priv fn step_link(mut r: Relay, slot: u64, client_ready: bool, server_ready: bool, server_writable: bool, now_us: u64) needs { std.sys.Net } {
+    match move std.mem.replace(mut r.links[slot], .None) {
+        .None => {}
+        .Some(link) => {
+            let k = move link
+            if k.flow.connecting && server_writable {
+                k.flow.connecting = false
+                if (try std.sys.Net.connect_finish(k.server)).is_err() {
+                    r.dial_failures += 1
+                    k.flow.server_eof = true
+                    if k.flow.speaks == .Http && k.client is .Some(_) { k.flow.to_client.push_str(BAD_GATEWAY) }
+                }
+            }
+            if k.flow.own {
+                if server_ready { read_server(mut k, mut r.scratch, mut r.own_log, now_us) }
+            } else {
+                if client_ready { read_client(mut k, mut r.scratch, mut r.log, now_us) }
+                if server_ready { read_server(mut k, mut r.scratch, mut r.log, now_us) }
+            }
+            flush(mut k)
+            put_link(mut r, slot, move k)
+        }
+    }
+    r.dirty.push(slot)
+}
+
+@derive(Copy)
+enum Got { Bytes, Nothing, End, Broken }
+
+priv fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Got needs { std.sys.Net } {
+    into.clear()
+    try {
+        if std.sys.Net.recv_upto(fd, mut into, READ_CHUNK)? == 0 { .End } else { .Bytes }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Nothing } else { .Broken }
+    }
+}
+
+priv fn read_client(mut k: Link, mut scratch: std.bytes.Bytes, mut log: Recorder, now_us: u64) needs { std.sys.Net } {
+    if k.flow.client_eof || k.flow.to_server.len() - k.flow.sent_server >= HIGH_WATER { return }
+    let got = if k.client is .Some(fd) { receive(fd, mut scratch) } else { Got.Nothing }
+    match got {
+        .Nothing => {}
+        .End => k.flow.client_eof = true
+        .Broken => k.flow.dead = true
+        .Bytes => if k.flow.speaks == .Pg {
+            k.flow.pg.client(scratch, now_us, mut log, mut k.flow.to_server, mut k.flow.to_client)
+        } else {
+            k.flow.to_server.push_bytes(scratch)
+            // Forward first, look second: parsing must not delay the request.
+            flush(mut k)
+            if k.flow.speaks == .Redis { k.flow.redis.client(scratch, now_us, mut log) }
+            else { k.flow.http.client(scratch, now_us, mut log) }
+        }
+    }
+}
+
+priv fn read_server(mut k: Link, mut scratch: std.bytes.Bytes, mut log: Recorder, now_us: u64) needs { std.sys.Net } {
+    if k.flow.speaks == .Feed {
+        read_feed(mut k, mut scratch, mut log, now_us)
+        return
+    }
+    if k.flow.connecting || k.flow.server_eof || k.flow.to_client.len() - k.flow.sent_client >= HIGH_WATER { return }
+    match receive(k.server, mut scratch) {
+        .Nothing => {}
+        .End | .Broken => k.flow.server_eof = true
+        .Bytes => {
+            if k.client is .Some(_) {
+                k.flow.to_client.push_bytes(scratch)
+                flush(mut k)
+            }
+            if k.flow.speaks == .Pg { k.flow.pg.server(scratch, now_us, mut log) }
+            else if k.flow.speaks == .Redis { k.flow.redis.server(scratch, now_us, mut log) }
+            else { k.flow.http.server(scratch, now_us, mut log) }
+        }
+    }
+}
+
+/// Reads all a feed has, so that nothing is left for after the answer it belongs to. The limit keeps
+/// an application that never stops talking from stopping everyone else.
+priv fn read_feed(mut k: Link, mut scratch: std.bytes.Bytes, mut log: Recorder, now_us: u64) needs { std.sys.Net } {
+    for _ in 0..64u64 {
+        match receive(k.server, mut scratch) {
+            .Nothing => return
+            .End | .Broken => {
+                k.flow.server_eof = true
+                return
+            }
+            .Bytes => k.flow.feed.server(scratch, now_us, mut log)
+        }
+    }
+}
+
+/// Sends what the sockets will take, and passes the client's end-of-stream on to the server.
+priv fn flush(mut k: Link) needs { std.sys.Net } {
+    if !k.flow.connecting && !k.flow.half_closed {
+        if !send_some(k.server, mut k.flow.to_server, mut k.flow.sent_server) {
+            // The server stopped listening but may still have an answer to read.
+            k.flow.to_server.clear()
+            k.flow.sent_server = 0
+            k.flow.half_closed = true
+        } else if k.flow.client_eof && k.flow.to_server.len() == 0 {
+            k.flow.half_closed = true
+            std.sys.Net.shutdown_write(k.server) ?? ()
+        }
+    }
+    if k.client is .Some(fd) {
+        if !send_some(fd, mut k.flow.to_client, mut k.flow.sent_client) { k.flow.dead = true }
+    }
+}
+
+/// `false` once the peer cannot be written to any more.
+priv fn send_some(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut sent: u64) -> bool needs { std.sys.Net } {
+    while sent < buf.len() {
+        let ok = try {
+            sent += std.sys.Net.send_from(fd, buf, sent)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return false }
+                false
+            }
+        }
+        if !ok { break }
+    }
+    if sent == buf.len() {
+        buf.clear()
+        sent = 0
+    } else if sent >= HIGH_WATER {
+        buf.consume(sent)
+        sent = 0
+    }
+    true
+}
+
+/// Asks the queue for exactly what `slot` is waiting for.
+priv fn rewatch(mut r: Relay, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.replace(mut r.links[slot], .None) {
+        .None => {}
+        .Some(link) => {
+            let k = move link
+            let up = k.flow.to_server.len() - k.flow.sent_server
+            let down = k.flow.to_client.len() - k.flow.sent_client
+            if k.client is .Some(fd) {
+                let want = Watch { read: !k.flow.client_eof && up < HIGH_WATER, write: down > 0 }
+                if !set_watch(mut r.poller, fd, slot * 2 + LISTENERS, want, mut k.flow.client_watch) { k.flow.dead = true }
+            }
+            let want = Watch { read: !k.flow.connecting && !k.flow.server_eof && down < HIGH_WATER, write: k.flow.connecting || up > 0 }
+            if !set_watch(mut r.poller, k.server, slot * 2 + LISTENERS + 1, want, mut k.flow.server_watch) { k.flow.dead = true }
+            put_link(mut r, slot, move k)
+        }
+    }
+}
+
+priv fn set_watch(mut p: std.sys.Poller, fd: std.os.Fd, token: u64, want: Watch, mut now: Watch) -> bool needs { std.sys.Poll } {
+    if want.read == now.read && want.write == now.write { return true }
+    let interest = std.sys.Interest.empty()
+    if want.read { interest = interest.with(.Readable) }
+    if want.write { interest = interest.with(.Writable) }
+    let tok = std.sys.Token { raw: token }
+    let done = if !want.read && !want.write { try std.sys.Poll.deregister_fd(mut p, fd.borrow()) }
+        else if now.on { try std.sys.Poll.modify_fd(mut p, fd.borrow(), tok, interest) }
+        else { try std.sys.Poll.register_fd(mut p, fd.borrow(), tok, interest) }
+    now = Watch { on: want.read || want.write, ..want }
+    done.is_ok()
+}
+
+/// Closes the touched connections that are finished and re-arms the rest. Runs after the whole
+/// batch, so an event for a closed slot can never reach the connection that took its place.
+priv fn reap(mut r: Relay, now_us: u64) needs { std.sys.Net, std.sys.Poll } {
+    while (try r.dirty.pop()).ok() is .Some(slot) {
+        let over = if r.links[slot] is .Some(k) {
+            k.flow.dead || (k.flow.server_eof && k.flow.to_client.len() == k.flow.sent_client)
+        } else { false }
+        if over { drop_link(mut r, slot, now_us) } else { rewatch(mut r, slot) }
+    }
+}
+
+priv fn drop_link(mut r: Relay, slot: u64, now_us: u64) needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.replace(mut r.links[slot], .None) {
+        .None => {}
+        .Some(link) => {
+            let k = move link
+            if r.own == .Some(slot) { r.own = .None }
+            if k.flow.own {
+                tap_closed(mut k.flow, now_us, mut r.own_log)
+            } else {
+                tap_closed(mut k.flow, now_us, mut r.log)
+            }
+            if k.client is .Some(fd) { std.sys.Poll.deregister_fd(mut r.poller, fd.borrow()) ?? () }
+            std.sys.Poll.deregister_fd(mut r.poller, k.server.borrow()) ?? ()
+            close_link(move k)
+        }
+    }
+}
+
+priv fn tap_closed(mut f: Flow, now_us: u64, mut log: Recorder) {
+    if f.speaks == .Http { f.http.closed(now_us, mut log) }
+}
+
+priv fn close_link(move k: Link) needs { std.sys.Net } {
+    let Link { client, server, flow: _ } = move k
+    close_optional(move client)
+    std.sys.Net.close_quiet(move server)
+}
+
+/// Sends `request` to `target` as Hemostat's own client and waits for the answer, serving the
+/// listeners meanwhile so the replayed service can reach its database through them. Status 0 means
+/// no answer came within `timeout_ns`.
+pub fn Relay.exchange(mut r: Relay, target: std.sys.SocketAddr, request: [u8], timeout_ns: u64) -> hemostat.core.HttpEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    while true {
+        // Notices an idle connection the server closed since the last exchange.
+        if r.own is .Some(_) { r.turn(0)? }
+        let reused = r.own is .Some(_)
+        if !reused {
+            r.own = dial(mut r, .None, target, .Http)
+        }
+        let start = r.now_us()
+        let .Some(slot) = r.own else { return unanswered(start, r.now_us()) }
+        load(mut r, slot, request, start)
+        let deadline = std.sys.Clock.now() + timeout_ns
+        while r.own_log.raw.is_empty() && r.own is .Some(_) {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            r.turn(deadline - now)?
+        }
+        let timed_out = r.own_log.raw.is_empty()
+        if timed_out { r.hang_up() }
+        let done = r.own_log.take()
+        if done.is_empty() { return unanswered(start, r.now_us()) }
+        let e = done[0].clone()
+        if e.status == 0 && reused && !timed_out {
+            // An idle connection the server had already closed. Nothing was processed; dial again.
+            continue
+        }
+        if std.text.ascii_lower_str(hemostat.core.header(e.res_headers, "connection") ?? "").contains("close") { r.hang_up() }
+        return e
+    }
+    unanswered(0, 0)
+}
+
+/// Queues `request` on Hemostat's own connection `slot` and sends what the socket takes.
+priv fn load(mut r: Relay, slot: u64, request: [u8], now_us: u64) needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.replace(mut r.links[slot], .None) {
+        .None => {}
+        .Some(link) => {
+            let k = move link
+            k.flow.to_server.push_bytes(request)
+            k.flow.http.client(request, now_us, mut r.own_log)
+            flush(mut k)
+            put_link(mut r, slot, move k)
+        }
+    }
+    rewatch(mut r, slot)
+}
+
+/// Sends `request` on a connection of its own and does not wait, so that several can be under way
+/// at once. `landed` returns the answer under the number this returns. `headers` are the
+/// request's: a statement with the same `traceparent` is credited to it.
+pub fn Relay.launch(mut r: Relay, target: std.sys.SocketAddr, headers: Vec<hemostat.core.Header>, request: [u8], timeout_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start_us = r.now_us()
+    let ticket = r.log.begin(headers)
+    let slot = dial(mut r, .None, target, .Http)
+    let seq = r.own_log.next_http
+    if slot is .Some(s) { load(mut r, s, request, start_us) }
+    r.flights.push(Flight { slot, seq, ticket, start_us, deadline_ns: std.sys.Clock.now() + timeout_ns })
+    ticket
+}
+
+/// Answers to launched requests: the first to arrive within `wait_ns` and any that came with it.
+/// Each has its launch number as `seq`, and status 0 when no answer came in time.
+pub fn Relay.landed(mut r: Relay, wait_ns: u64) -> Vec<hemostat.core.HttpEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + wait_ns
+    while true {
+        let done = collect(mut r)
+        let now = std.sys.Clock.now()
+        if !done.is_empty() || r.flights.is_empty() || now >= until { return done }
+        let wake = until
+        for f in r.flights { wake = std.num.min(wake, f.deadline_ns) }
+        r.turn(if wake > now { wake - now } else { 0 })?
+    }
+    []
+}
+
+priv fn collect(mut r: Relay) -> Vec<hemostat.core.HttpEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let now_us = r.now_us()
+    let flights = std.mem.take(mut r.flights)
+    // Closing files the request as unanswered.
+    for f in flights { if f.slot is .Some(s) && now >= f.deadline_ns { drop_link(mut r, s, now_us) } }
+    let answers = r.own_log.take()
+    let out: Vec<hemostat.core.HttpEvent> = []
+    for f in flights {
+        let found: Option<hemostat.core.HttpEvent> = .None
+        for e in answers { if e.seq == f.seq { found = .Some(e.clone()) } }
+        let gone = if f.slot is .Some(s) { r.links[s] is .None } else { true }
+        if found is .None && gone { found = .Some(unanswered(f.start_us, now_us)) }
+        if found is .Some(e) {
+            let answer = e.clone()
+            answer.seq = f.ticket
+            r.log.forget(f.ticket)
+            if f.slot is .Some(s) { drop_link(mut r, s, now_us) }
+            out.push(move answer)
+        } else {
+            r.flights.push(f)
+        }
+    }
+    out
+}
+
+priv fn unanswered(start_us: u64, now_us: u64) -> hemostat.core.HttpEvent {
+    hemostat.core.HttpEvent { seq: 0, start_us, duration_us: now_us - start_us, method: "", path: "" }
+}
+
+/// Drops Hemostat's own client connection.
+pub fn Relay.hang_up(mut r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if r.own is .Some(slot) { drop_link(mut r, slot, r.now_us()) }
+}
+
+/// Ends every connection, filing what was open as unanswered. `drain` first gets the rest.
+pub fn Relay.disconnect(mut r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = r.now_us()
+    for i in 0..r.links.len() { drop_link(mut r, i, now) }
+}
+
+pub fn Relay.close(move r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let all = move r
+    all.disconnect()
+    let Relay { poller, listeners, links, events: _, epoch_ns: _, own: _, flights: _, log: _, own_log: _, dial_failures: _, scratch: _, dirty: _ } = move all
+    let p = move poller
+    close_poller(mut p)
+    close_listeners(move listeners)
+    Vec.drain_with(move links) { move l =>
+        match move l {
+            .Some(k) => close_link(move k)
+            .None => {}
+        }
+    }
+}

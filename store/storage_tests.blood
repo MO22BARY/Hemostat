@@ -1,0 +1,45 @@
+namespace hemostat.store
+
+priv fn sample() -> hemostat.core.Trace {
+    let t = hemostat.core.Trace {
+        session: hemostat.core.Session {
+            id: "s1", created_at: 1_700_000_000_000, target_url: "http://127.0.0.1:3000", redacted_verified: true,
+            chaos: .Some(hemostat.core.ChaosPlan { seed: 18_446_744_073_709_551_615, drop_ppm: 20_000 }), redact_keys: ["iban"],
+        },
+    }
+    for seq in 1..1204 {
+        t.http.push(hemostat.core.HttpEvent {
+            seq, method: "POST", path: "/orders/$seq", status: 201, start_us: seq * 10, duration_us: 7,
+            req_headers: [hemostat.core.Header { name: "Content-Type", value: "application/json" }],
+            req_body: std.bytes.of_str("{\"n\":$seq}"), res_body: [0, 255, 10],
+        })
+    }
+    t.sql.push(hemostat.core.SqlEvent { seq: 1, parent: .Some(1), query: "SELECT ?", start_us: 11, duration_us: 3, rows_affected: 1 })
+    t.sql.push(hemostat.core.SqlEvent { seq: 2, query: "BEGIN" })
+    t
+}
+
+test "a trace comes back from its file exactly as it was saved" {
+    provide { std.sys.MemFs } {
+        let t = sample()
+        save_trace("/s.trace", t, false)?
+        assert load_trace("/s.trace")? == t
+        assert (try save_trace("/s.trace", t, false)).is_err()
+        t.http.truncate(2)
+        save_trace("/s.trace", t, true)?
+        assert load_trace("/s.trace")?.http.len() == 2
+    }
+}
+
+test "files that are not traces are refused" {
+    provide { std.sys.MemFs } {
+        assert (try load_trace("/none")).is_err()
+        std.sys.Fs.write("/junk", std.bytes.of_str("not a database at all"))?
+        assert (try load_trace("/junk")).is_err()
+        let db = bsqlite.Database.open_writer("/other.db", "")?
+        let made = try db.exec("CREATE TABLE t(a)")
+        bsqlite.Database.close(move db)
+        assert made.is_ok()
+        assert (try load_trace("/other.db")).is_err()
+    }
+}

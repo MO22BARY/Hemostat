@@ -1,0 +1,56 @@
+/// Redis commands reduced to their shape. Values never appear, and of a key only the leading words
+/// do, so `GET user:42` and `GET user:43` are one query and a session id in a key is not stored.
+namespace hemostat.core
+
+/// Commands whose first argument is a password, a script or a setting and never a key.
+const KEYLESS: [str; 14] = [
+    "AUTH", "HELLO", "ACL", "CONFIG", "CLIENT", "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "SCRIPT", "FUNCTION", "ECHO", "PING", "MIGRATE",
+]
+/// Longest part of a key that is taken for a word.
+const MAX_KEY_WORD: u64 = 24
+
+/// The shape of a command with `argc` arguments after its name, or `None` when `name` cannot be
+/// the name of one.
+pub fn normalize_redis(name: str, first: str, argc: u64) -> Option<str> {
+    if name.is_empty() || name.len() > MAX_KEY_WORD { return .None }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        // Module commands look like `JSON.GET`.
+        if !(is_letter(c) || c == '.' || c == '_' || (i > 0 && c >= '0' && c <= '9')) { return .None }
+    }
+    let out = std.text.ascii_upper_str(name)
+    if argc == 0 { return .Some(out) }
+    let keyless = false
+    for k in KEYLESS { if k == out { keyless = true } }
+    if keyless { return .Some("$out ?") }
+    .Some("$out ${key_shape(first)}${if argc > 1 { " ?" } else { "" }}")
+}
+
+/// `user:42:name` as `user:?`: words up to the first part that is not one. The last part is always
+/// hidden, because a key without a prefix may be a value.
+priv fn key_shape(key: str) -> str {
+    let parts = key.split(":")
+    let out = ""
+    for i in 0..parts.len() - 1 {
+        if !is_plain_word(parts[i]) { break }
+        out.push(parts[i])
+        out.push(":")
+    }
+    "$out?"
+}
+
+/// Letters of one case. A random id mixes cases or has digits.
+priv fn is_plain_word(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_KEY_WORD { return false }
+    let small = false
+    let large = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { small = true }
+        else if c >= 'A' && c <= 'Z' { large = true }
+        else if c != '_' && c != '-' { return false }
+    }
+    small != large
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }

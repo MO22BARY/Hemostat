@@ -1,0 +1,63 @@
+name: Hemostat replay
+description: Replays recorded API traffic against the build of a pull request and fails when its behaviour changed.
+branding:
+  icon: activity
+  color: red
+inputs:
+  trace:
+    description: Path of a trace from `hemostat record`
+    required: true
+  target:
+    description: URL of the running build, such as http://127.0.0.1:3000
+    required: true
+  ignore-fields:
+    description: Field names or JSON paths to leave out, separated by commas
+    default: ""
+  headers:
+    description: "Headers to send with every request, one `Name: value` per line"
+    default: ""
+  max-latency-ratio:
+    description: Also compare latency, accepting p50 and p95 up to this multiple of the recording; empty skips latency, which is noise on shared runners
+    default: ""
+  wait-seconds:
+    description: How long to wait for the target to accept connections
+    default: "60"
+  fail-on-difference:
+    description: Set to false to report differences without failing the job
+    default: "true"
+  version:
+    description: Release to download, such as v0.1.0
+    default: v0.1.0
+  binary:
+    description: Use this hemostat instead of downloading one
+    default: ""
+outputs:
+  report:
+    description: Path of the JSON lines report
+    value: ${{ steps.replay.outputs.report }}
+  changed:
+    description: true when the build behaved differently
+    value: ${{ steps.replay.outputs.changed }}
+runs:
+  using: composite
+  steps:
+    - id: replay
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/ci/replay.sh"'
+      env:
+        TRACE: ${{ inputs.trace }}
+        TARGET: ${{ inputs.target }}
+        IGNORE_FIELDS: ${{ inputs.ignore-fields }}
+        HEADERS: ${{ inputs.headers }}
+        MAX_LATENCY_RATIO: ${{ inputs.max-latency-ratio }}
+        WAIT_SECONDS: ${{ inputs.wait-seconds }}
+        FAIL_ON_DIFFERENCE: ${{ inputs.fail-on-difference }}
+        VERSION: ${{ inputs.version }}
+        HEMOSTAT: ${{ inputs.binary }}
+        REPOSITORY: ${{ github.action_repository || github.repository }}
+    - if: always() && steps.replay.outputs.report != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: hemostat-report
+        path: ${{ steps.replay.outputs.report }}
+        overwrite: true

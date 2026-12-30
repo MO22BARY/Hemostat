@@ -1,0 +1,180 @@
+/// Keeps a replay alive when the server makes up its own values. A recording says
+/// `POST /orders` answered `{"id":"9f1c"}` and the next call was `GET /orders/9f1c`; the replayed
+/// server answers with another id, so the next call has to use that one. The same table fills in
+/// the cookies and tokens the recording holds only as `[REDACTED]`.
+namespace hemostat.core
+
+pub struct Rebinder {
+    /// Recorded value to live value.
+    priv values: Map<str, str>
+    /// Live cookies by name.
+    priv cookies: Map<str, str>
+    /// Live values of redacted JSON fields, by field name.
+    priv secrets: Map<str, str>
+    /// The last token a response handed out, for `Authorization: Bearer [REDACTED]`.
+    priv bearer: Option<str> = .None
+}
+
+pub fn Rebinder.new() -> Rebinder { Rebinder { values: Map.new(), cookies: Map.new(), secrets: Map.new() } }
+
+/// Pairs what the recorded response held with what the live one holds in the same place.
+pub fn Rebinder.learn(mut r: Rebinder, recorded: HttpEvent, live: HttpEvent) {
+    for h in live.res_headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "set-cookie") { continue }
+        let pair = h.value.split(";")[0].clone()
+        let at = pair.find("=") ?? pair.len()
+        if at < pair.len() { r.cookies.insert(pair[0..at].trim().clone(), pair[at + 1..].clone()) }
+    }
+    if header(recorded.res_headers, "location") is .Some(a) && header(live.res_headers, "location") is .Some(b) {
+        let x = target_parts(a)
+        let y = target_parts(b)
+        if x.len() == y.len() {
+            for i in 0..x.len() { pair_up(mut r, x[i], y[i], true) }
+        }
+    }
+    let a = (try std.json.Value.parse_bytes(recorded.res_body)).ok()
+    let b = (try std.json.Value.parse_bytes(live.res_body)).ok()
+    if a is .Some(x) && b is .Some(y) { learn_json(mut r, x, y, "") }
+}
+
+priv fn learn_json(mut r: Rebinder, a: std.json.Value, b: std.json.Value, key: str) {
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if b.get_view(k) is .Some(other) { learn_json(mut r, values.get(i), other, k) }
+        }
+        return
+    }
+    if a is .List { items } {
+        // Lists of different lengths do not line up, so nothing can be concluded from them.
+        if b.is_array() && b.len() == items.len() {
+            for i in 0..items.len() {
+                if b.at_view(i) is .Some(other) { learn_json(mut r, items.get(i), other, key) }
+            }
+        }
+        return
+    }
+    if a is .Str(x) && b is .Str(y) {
+        if x == MASK {
+            r.secrets.insert(key.clone(), y.clone())
+            let k = std.text.ascii_lower_str(key)
+            if k.contains("token") || k.contains("jwt") { r.bearer = .Some(y.clone()) }
+        } else { pair_up(mut r, x, y, true) }
+    }
+    if a is .Number(x) && b is .Number(y) { pair_up(mut r, x.text, y.text, names_id(key)) }
+}
+
+priv fn pair_up(mut r: Rebinder, recorded: str, live: str, telling: bool) {
+    if recorded == live {
+        // The server gave this value back unchanged; an older pairing no longer holds.
+        let _ = r.values.remove(recorded)
+    } else if telling && is_distinctive(recorded) && !live.is_empty() {
+        r.values.insert(recorded.clone(), live.clone())
+    }
+}
+
+/// `recorded` as the live server expects to receive it.
+pub fn Rebinder.request(r: Rebinder, recorded: HttpEvent) -> HttpEvent {
+    let e = recorded.clone()
+    e.path = rewrite_target(r, e.path)
+    for i in 0..e.req_headers.len() {
+        let h = e.req_headers[i].clone()
+        let name = std.text.ascii_lower_str(h.name)
+        if name == "cookie" { h.value = fill_cookies(r, h.value) }
+        else if h.value.contains(MASK) && r.bearer is .Some(token) && name == "authorization" { h.value = h.value.replace(MASK, token) }
+        e.req_headers[i] = move h
+    }
+    let body = (try std.json.Value.parse_bytes(e.req_body)).ok()
+    if body is .Some(v) {
+        let changed = false
+        let out = ""
+        rewrite_json(r, v, "", mut out, mut changed)
+        if changed { e.req_body = std.bytes.of_str(out) }
+    }
+    e
+}
+
+priv fn fill_cookies(r: Rebinder, value: str) -> str {
+    let out = ""
+    for part in value.split(";") {
+        let p = part.trim()
+        let at = p.find("=") ?? p.len()
+        if !out.is_empty() { out.push("; ") }
+        if r.cookies.lookup(p[0..at]) is .Some(v) { out.push("${p[0..at]}=$v") } else { out.push(p) }
+    }
+    out
+}
+
+/// Replaces whole path segments and query values, never parts of them.
+priv fn rewrite_target(r: Rebinder, target: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..target.len() + 1 {
+        let at_end = i == target.len()
+        if !at_end && !is_delimiter(target.byte(i)) { continue }
+        let part = target[from..i].clone()
+        out.push(r.values.lookup(part) ?? part)
+        if !at_end { out.push(target[i..i + 1]) }
+        from = i + 1
+    }
+    out
+}
+
+priv fn is_delimiter(c: u8) -> bool { c == '/' || c == '?' || c == '&' || c == '=' }
+
+priv fn target_parts(target: str) -> Vec<str> {
+    let bare = target.replace("?", "/").replace("&", "/").replace("=", "/")
+    bare.split("/")
+}
+
+/// Writes `v` as JSON text with every known value replaced.
+priv fn rewrite_json(r: Rebinder, v: std.json.Value, key: str, mut out: str, mut changed: bool) {
+    match v {
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode<str>(keys.get(i)))
+                out.push(":")
+                rewrite_json(r, values.get(i), keys.get(i), mut out, mut changed)
+            }
+            out.push("}")
+        }
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                rewrite_json(r, items.get(i), key, mut out, mut changed)
+            }
+            out.push("]")
+        }
+        .Str(s) => {
+            let live = if s == MASK { r.secrets.lookup(key) } else { r.values.lookup(s) }
+            changed = changed || live is .Some(_)
+            out.push(std.json.encode<str>(live ?? s))
+        }
+        .Number(n) => {
+            let live = if names_id(key) { r.values.lookup(n.text) } else { Option<str>.None }
+            changed = changed || live is .Some(_)
+            out.push(live ?? n.text)
+        }
+        _ => out.push(v.encode()),
+    }
+}
+
+/// Whether a JSON field holds an id: `id`, `user_id`, `orderId`.
+fn names_id(key: str) -> bool { std.text.ascii_lower_str(key).ends_with("id") }
+
+/// Whether a value can be told from chance: any number, or text of six bytes and more.
+fn is_distinctive(s: str) -> bool {
+    if s.is_empty() || s.len() > 200 || s == MASK { return false }
+    s.len() >= 6 || is_number(s)
+}
+
+fn is_number(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    !s.is_empty()
+}

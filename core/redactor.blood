@@ -1,0 +1,612 @@
+/// Secrets leave the process only as `[REDACTED]`.
+///
+/// `Redactor` is a byte-at-a-time state machine. `feed` is a loop over `step`, so where a chunk
+/// ends cannot change what comes out: all look-behind lives in the state. `redactor_model_tests`
+/// checks that exhaustively, over every way of cutting each document.
+///
+/// It fails closed. An unbalanced quote or bracket after a sensitive key redacts to the end of the
+/// input, and an over-long URL authority is dropped whole.
+///
+/// Not covered: key names hidden behind JSON `\u` escapes, and secrets in fields whose name says
+/// nothing and whose value has no known prefix. Pass such names with `--redact-keys`.
+namespace hemostat.core
+
+pub const MASK: str = "[REDACTED]"
+
+/// Word bytes kept back so a key can be judged when it ends. Longer than any name in the tables.
+const WINDOW: u64 = 64
+/// How far the window may grow before the oldest bytes are let go.
+const WINDOW_MAX: u64 = 256
+/// Longest `user:password` part of a URL held for inspection.
+const AUTHORITY_MAX: u64 = 512
+
+/// A key containing one of these is sensitive, compared in lower case without `-`, `_` or `.`.
+const KEY_CONTAINS: [str; 10] = [
+    "password", "passwd", "passphrase", "secret", "credential",
+    "privatekey", "apikey", "accesskey", "encryptionkey", "cardnumber",
+]
+/// `next_page_token` is masked too; `max_tokens` and `token_count` are not.
+const KEY_ENDS: [str; 6] = ["token", "authorization", "cookie", "sessionid", "pwd", "jwt"]
+const KEY_IS: [str; 8] = ["pass", "pin", "otp", "cvv", "cvc", "ssn", "sid", "bearer"]
+
+/// Values recognisable on their own, whatever field they sit in.
+const TOKEN_PREFIXES: [str; 17] = [
+    "sk-", "sk_live_", "sk_test_", "rk_live_", "pk_live_", "whsec_", "ghp_", "gho_", "ghs_", "ghu_",
+    "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA", "AIza", "eyJ",
+]
+
+/// Shortest and longest of `TOKEN_PREFIXES`; a test holds them to it.
+const PREFIX_MIN: u64 = 3
+const PREFIX_MAX: u64 = 11
+
+/// Shortest name in the key tables.
+const KEY_MIN: u64 = 3
+
+/// How keys and values are separated.
+@derive(Copy, Eq, Hash, Show)
+pub enum Redactor.Syntax {
+    /// JSON, XML, logs, multipart: anything that is not a query string.
+    Auto
+    /// `a=1&b=2`, percent-encoded.
+    Form
+}
+
+/// What ends an unquoted secret.
+@derive(Copy, Eq, Hash, Show)
+enum Redactor.Until {
+    /// `key=value`: `&`, `;`, a quote or white space.
+    Pair
+    /// A bare JSON scalar: `,`, a closing bracket or white space.
+    Json
+    /// `key: value` outside JSON: the end of the line.
+    Line
+    /// `<key>value</key>`: the closing tag.
+    Tag
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Redactor.Phase {
+    /// Between words.
+    Text
+    /// In a word; its last bytes are in `hold`.
+    Word
+    /// Past a sensitive key, looking for its separator.
+    AfterKey { quoted: bool, newlines: u8 }
+    /// Inside `<password attr="..">`, which may hold secrets itself.
+    TagAttrs
+    /// Past the separator. `slashes` counts the backslashes of an escaped opening quote.
+    BeforeValue { until: Redactor.Until, literal: bool, slashes: u64 }
+    /// In a quoted secret that opened after `level` backslashes; `run` counts those just seen.
+    Quoted { quote: u8, level: u64, run: u64 }
+    /// A bare JSON scalar: `hold` keeps it until it proves to be `null`, `true` or `false`.
+    Literal
+    Bare { until: Redactor.Until, lt: bool }
+    /// In `{..}` or `[..]` under a sensitive key.
+    Container { depth: u64, in_str: bool, esc: bool }
+    /// Dropping the rest of a token already masked.
+    Token
+    /// Past the word `Bearer`.
+    Scheme { spaced: bool }
+    /// After `://`; `hold` may be `user:password`.
+    Authority { masked: bool }
+    /// In the key of a form pair.
+    FormKey
+    /// In the value of a sensitive form pair.
+    FormSecret
+}
+
+@derive(Eq, Hash)
+pub struct Redactor {
+    priv syntax: Redactor.Syntax
+    priv phase: Redactor.Phase
+    /// Bytes read but not written yet.
+    priv hold: Vec<u8> = []
+    /// Bytes of the current word so far, including any already let go.
+    priv word_len: u64 = 0
+    /// The byte before the current word.
+    priv before: u8 = 0
+    /// Progress through `://`.
+    priv scheme: u8 = 0
+    /// Extra key names, already normalised.
+    priv extra: Vec<str> = []
+}
+
+pub fn Redactor.new(syntax: Redactor.Syntax) -> Redactor { Redactor.with_keys(syntax, []) }
+
+/// A redactor that also treats `keys` as sensitive names.
+pub fn Redactor.with_keys(syntax: Redactor.Syntax, keys: Vec<str>) -> Redactor {
+    let extra: Vec<str> = []
+    for k in keys {
+        let n = normal_key(std.bytes.of_str(k))
+        if !n.is_empty() { extra.push(n) }
+    }
+    Redactor { syntax, phase: start_of(syntax), extra }
+}
+
+/// Appends the safe part of `chunk` to `out`. Bytes that might begin a secret wait for the next call.
+pub fn Redactor.feed(mut r: Redactor, chunk: [u8], mut out: Vec<u8>) {
+    for i in 0..chunk.len() { step(mut r, chunk[i], mut out) }
+}
+
+/// Writes what was held back and resets the machine for the next document.
+pub fn Redactor.finish(mut r: Redactor, mut out: Vec<u8>) {
+    match r.phase {
+        .Word | .Authority { .. } => flush(mut r, mut out)
+        .FormKey => flush(mut r, mut out)
+        .Literal => end_literal(mut r, mut out)
+        .BeforeValue { slashes, .. } => if slashes > 0 { put(mut out, MASK) }
+        _ => {}
+    }
+    r.hold.clear()
+    r.word_len = 0
+    r.before = 0
+    r.scheme = 0
+    r.phase = start_of(r.syntax)
+}
+
+/// `bytes` redacted in one call.
+pub fn redact(bytes: [u8], syntax: Redactor.Syntax, keys: Vec<str>) -> Vec<u8> {
+    let r = Redactor.with_keys(syntax, keys)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() + 16)
+    r.feed(bytes, mut out)
+    r.finish(mut out)
+    out
+}
+
+/// Whether a field called `name` holds a secret.
+pub fn is_sensitive_key(name: str, keys: Vec<str>) -> bool {
+    let r = Redactor.with_keys(.Auto, keys)
+    sensitive(normal_key(std.bytes.of_str(name)), r.extra)
+}
+
+/// A header with its secret masked. Cookies keep their names and `Authorization` its scheme, so a
+/// reader still sees what was sent.
+pub fn redact_header(h: Header, keys: Vec<str>) -> Header {
+    let name = std.text.ascii_lower_str(h.name)
+    let value = if name == "cookie" {
+        mask_cookies(h.value)
+    } else if name == "set-cookie" {
+        mask_set_cookie(h.value)
+    } else if name == "authorization" || name == "proxy-authorization" {
+        mask_authorization(h.value)
+    } else if is_sensitive_key(h.name, keys) {
+        MASK.clone()
+    } else if name == "location" || name == "referer" || name == "content-location" {
+        redact_target(h.value, keys)
+    } else {
+        lossy(redact(std.bytes.of_str(h.value), .Auto, keys))
+    }
+    Header { name: h.name.clone(), value }
+}
+
+/// A request target or URL: the query goes through the form rules, the rest through the text rules.
+pub fn redact_target(target: str, keys: Vec<str>) -> str {
+    let at = target.find("?") ?? target.len()
+    let head: view str = target[0..at]
+    let out = lossy(redact(std.bytes.of_str(head), .Auto, keys))
+    if at < target.len() {
+        let query: view str = target[at + 1..target.len()]
+        out.push("?")
+        out.push(lossy(redact(std.bytes.of_str(query), .Form, keys)))
+    }
+    out
+}
+
+/// A body, read by the rules its content type calls for.
+pub fn redact_body(body: [u8], content_type: str, keys: Vec<str>) -> Vec<u8> {
+    let form = std.text.ascii_lower_str(content_type).contains("x-www-form-urlencoded")
+    redact(body, if form { Redactor.Syntax.Form } else { Redactor.Syntax.Auto }, keys)
+}
+
+priv fn mask_cookies(value: str) -> str {
+    let out = ""
+    for part in value.split(";") {
+        if !out.is_empty() { out.push("; ") }
+        let eq = part.find("=") ?? part.len()
+        if eq == part.len() { out.push(MASK) } else {
+            let name: view str = part[0..eq]
+            out.push(name.trim())
+            out.push("=")
+            out.push(MASK)
+        }
+    }
+    out
+}
+
+priv fn mask_set_cookie(value: str) -> str {
+    let end = value.find(";") ?? value.len()
+    let pair: view str = value[0..end]
+    let attrs: view str = value[end..value.len()]
+    let out = mask_cookies(pair)
+    out.push(attrs)
+    out
+}
+
+priv fn mask_authorization(value: str) -> str {
+    let v = value.trim()
+    let at = v.find(" ") ?? 0
+    if at == 0 { return MASK.clone() }
+    let sent = v[0..at].clone()
+    let scheme = std.text.ascii_lower_str(sent)
+    let known = scheme == "bearer" || scheme == "basic" || scheme == "digest" || scheme == "token"
+        || scheme == "negotiate" || scheme == "aws4-hmac-sha256"
+    if known { "$sent $MASK" } else { MASK.clone() }
+}
+
+priv fn lossy(move bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn start_of(syntax: Redactor.Syntax) -> Redactor.Phase {
+    if syntax is .Form { .FormKey } else { .Text }
+}
+
+priv fn put(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn flush(mut r: Redactor, mut out: Vec<u8>) {
+    out.append_copy(r.hold)
+    r.hold.clear()
+}
+
+/// Bytes that make up a key or an identifier.
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+/// Bytes that can follow inside a bearer token, JWT, base64 or percent-encoded value.
+priv fn is_token(b: u8) -> bool {
+    is_word(b) || b == '.' || b == '+' || b == '/' || b == '=' || b == '~' || b == '%'
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+/// Lower case, percent-decoded, with everything but letters and digits dropped.
+priv fn normal_key(word: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < word.len() {
+        let b = word[i]
+        i += 1
+        if b == '%' && i + 1 < word.len() {
+            if hex(word[i]) is .Some(hi) && hex(word[i + 1]) is .Some(lo) {
+                b = hi * 16 + lo
+                i += 2
+            }
+        }
+        if b >= 'A' && b <= 'Z' { b += 32 }
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push_byte(b) }
+    }
+    out
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+priv fn sensitive(key: str, extra: Vec<str>) -> bool {
+    // "secret" is the shortest of these.
+    if key.len() >= 6 { for k in KEY_CONTAINS { if key.contains(k) { return true } } }
+    for k in KEY_ENDS { if key.ends_with(k) { return true } }
+    for k in KEY_IS { if key == k { return true } }
+    for k in extra { if key.ends_with(k) { return true } }
+    false
+}
+
+/// Whether the word so far is exactly one of the token prefixes.
+priv fn is_token_prefix(word: Vec<u8>) -> bool {
+    // Every word passes here once per byte.
+    if word.len() < PREFIX_MIN || word.len() > PREFIX_MAX { return false }
+    for p in TOKEN_PREFIXES {
+        if p.len() == word.len() && std.bytes.starts_with(word, p) { return true }
+    }
+    false
+}
+
+/// Reads one byte. Every branch moves at least one step toward consuming `b`, so the loop that
+/// hands a byte from one phase to the next ends.
+priv fn step(mut r: Redactor, b: u8, mut out: Vec<u8>) {
+    if r.syntax is .Form && b == '&' {
+        end_pair(mut r, mut out)
+        out.push(b)
+        return
+    }
+    while !take(mut r, b, mut out) {}
+}
+
+/// `&` ends whatever a form pair was doing.
+priv fn end_pair(mut r: Redactor, mut out: Vec<u8>) {
+    r.finish(mut out)
+}
+
+/// Offers `b` to the current phase. `false` means the phase changed without using it.
+priv fn take(mut r: Redactor, b: u8, mut out: Vec<u8>) -> bool {
+    match r.phase {
+        .Text => {
+            if is_word(b) && b != '-' && b != '_' {
+                r.hold.push(b)
+                r.word_len = 1
+                r.scheme = 0
+                r.phase = .Word
+                return true
+            }
+            r.before = b
+            out.push(b)
+            if b == ':' { r.scheme = 1 }
+            else if b == '/' && r.scheme == 1 { r.scheme = 2 }
+            else if b == '/' && r.scheme == 2 {
+                r.scheme = 0
+                r.phase = .Authority { masked: false }
+            }
+            else if b != '\\' { r.scheme = 0 }
+            true
+        }
+        .Word => take_word(mut r, b, mut out)
+        .AfterKey { quoted, newlines } => take_after_key(mut r, b, quoted, newlines, mut out)
+        .TagAttrs => {
+            if b == '>' {
+                out.push(b)
+                r.phase = .BeforeValue { until: .Tag, literal: false, slashes: 0 }
+            }
+            true
+        }
+        .BeforeValue { until, literal, slashes } => take_before_value(mut r, b, until, literal, slashes, mut out)
+        .Quoted { quote, level, run } => {
+            if b == '\\' {
+                r.phase = .Quoted { quote, level, run: run + 1 }
+            } else if b == quote && (run < level || run % (2 * (level + 1)) == level) {
+                for _ in 0..std.num.min(run, level) { out.push('\\') }
+                out.push(b)
+                r.before = b
+                r.phase = .Text
+            } else {
+                r.phase = .Quoted { quote, level, run: 0 }
+            }
+            true
+        }
+        .Literal => {
+            if b == ',' || b == '}' || b == ']' || is_space(b) {
+                end_literal(mut r, mut out)
+                r.phase = .Text
+                return false
+            }
+            r.hold.push(b)
+            if r.hold.len() > 5 {
+                r.hold.clear()
+                put(mut out, "\"$MASK\"")
+                r.phase = .Bare { until: .Json, lt: false }
+            }
+            true
+        }
+        .Bare { until, lt } => take_bare(mut r, b, until, lt, mut out)
+        .Container { depth, in_str, esc } => {
+            if in_str {
+                r.phase = .Container { depth, in_str: esc || b != '"', esc: !esc && b == '\\' }
+            } else if b == '"' {
+                r.phase = .Container { depth, in_str: true, esc: false }
+            } else if b == '{' || b == '[' {
+                r.phase = .Container { depth: depth + 1, in_str: false, esc: false }
+            } else if b == '}' || b == ']' {
+                r.phase = if depth <= 1 { .Text } else { .Container { depth: depth - 1, in_str: false, esc: false } }
+            }
+            true
+        }
+        .Token => {
+            if is_token(b) { return true }
+            r.phase = .Text
+            false
+        }
+        .Scheme { spaced } => {
+            if b == ' ' || b == '\t' {
+                out.push(b)
+                r.phase = .Scheme { spaced: true }
+                return true
+            }
+            if b == '%' || (spaced && is_token(b)) {
+                put(mut out, MASK)
+                r.phase = .Token
+                return true
+            }
+            r.phase = .AfterKey { quoted: false, newlines: 0 }
+            false
+        }
+        .Authority { masked } => take_authority(mut r, b, masked, mut out)
+        .FormKey => {
+            if b != '=' {
+                r.hold.push(b)
+                return true
+            }
+            let secret = r.hold.len() > WINDOW_MAX || sensitive(normal_key(r.hold), r.extra)
+            flush(mut r, mut out)
+            out.push(b)
+            if secret { put(mut out, MASK) }
+            r.phase = if secret { .FormSecret } else { .Text }
+            true
+        }
+        .FormSecret => true
+    }
+}
+
+priv fn take_word(mut r: Redactor, b: u8, mut out: Vec<u8>) -> bool {
+    if is_word(b) {
+        r.hold.push(b)
+        r.word_len += 1
+        if r.word_len == r.hold.len() && is_token_prefix(r.hold) {
+            r.hold.clear()
+            put(mut out, MASK)
+            r.phase = .Token
+        } else if r.hold.len() >= WINDOW_MAX {
+            let cut = r.hold.len() - WINDOW
+            let tail: Vec<u8> = r.hold.slice(cut, r.hold.len())
+            r.hold.truncate(cut)
+            flush(mut r, mut out)
+            r.hold = move tail
+        }
+        return true
+    }
+    // Short words, most of a JSON body's numbers among them, need no normalising to be let through.
+    let key = if r.hold.len() < KEY_MIN && r.extra.is_empty() { "" } else { normal_key(r.hold) }
+    let secret = !key.is_empty() && sensitive(key, r.extra)
+    flush(mut r, mut out)
+    r.word_len = 0
+    r.phase = if key == "bearer" { .Scheme { spaced: false } }
+        else if secret && r.before == '<' && b != '>' { .TagAttrs }
+        else if secret { .AfterKey { quoted: false, newlines: 0 } }
+        else { .Text }
+    if r.phase is .TagAttrs {
+        if b == '/' { r.phase = .Text; return false }
+        out.push(' ')
+        put(mut out, MASK)
+        return true
+    }
+    false
+}
+
+priv fn take_after_key(mut r: Redactor, b: u8, quoted: bool, newlines: u8, mut out: Vec<u8>) -> bool {
+    if b == '"' || b == '\'' {
+        out.push(b)
+        r.phase = .AfterKey { quoted: true, newlines }
+        return true
+    }
+    if b == '\\' || b == ']' || b == ' ' || b == '\t' || b == '\r' {
+        out.push(b)
+        return true
+    }
+    if b == '\n' {
+        out.push(b)
+        // `name="password"`, a blank line, then the value: a multipart field.
+        r.phase = if quoted && newlines == 1 { .BeforeValue { until: .Line, literal: false, slashes: 0 } }
+            else if newlines == 1 { .Text }
+            else { .AfterKey { quoted, newlines: newlines + 1 } }
+        return true
+    }
+    if b == ':' || b == '=' {
+        out.push(b)
+        r.phase = .BeforeValue { until: if b == '=' { .Pair } else { .Line }, literal: quoted && b == ':', slashes: 0 }
+        return true
+    }
+    if b == '>' && r.before == '<' && !quoted {
+        out.push(b)
+        r.phase = .BeforeValue { until: .Tag, literal: false, slashes: 0 }
+        return true
+    }
+    if b == '%' {
+        // `token%3Dabc`: a separator that was percent-encoded with everything around it.
+        put(mut out, MASK)
+        r.phase = .Bare { until: .Pair, lt: false }
+        return true
+    }
+    r.phase = .Text
+    false
+}
+
+priv fn take_before_value(mut r: Redactor, b: u8, until: Redactor.Until, literal: bool, slashes: u64, mut out: Vec<u8>) -> bool {
+    if b == '\\' {
+        r.phase = .BeforeValue { until, literal, slashes: slashes + 1 }
+        return true
+    }
+    if (b == '"' || b == '\'') && !(until is .Tag) {
+        for _ in 0..slashes { out.push('\\') }
+        out.push(b)
+        put(mut out, MASK)
+        r.phase = .Quoted { quote: b, level: slashes, run: 0 }
+        return true
+    }
+    if slashes == 0 {
+        if is_space(b) || (b == '>' && !(until is .Tag)) {
+            out.push(b)
+            return true
+        }
+        if (b == '{' || b == '[') && !(until is .Tag) {
+            put(mut out, "\"$MASK\"")
+            r.phase = .Container { depth: 1, in_str: false, esc: false }
+            return true
+        }
+        if literal {
+            r.phase = .Literal
+            return false
+        }
+        if until is .Pair && (b == '&' || b == ';') {
+            r.phase = .Text
+            return false
+        }
+    }
+    put(mut out, MASK)
+    r.phase = .Bare { until, lt: false }
+    false
+}
+
+priv fn take_bare(mut r: Redactor, b: u8, until: Redactor.Until, lt: bool, mut out: Vec<u8>) -> bool {
+    let done = match until {
+        .Pair => is_space(b) || b == '&' || b == ';' || b == '"' || b == '\''
+        .Json => is_space(b) || b == ',' || b == '}' || b == ']'
+        .Line => b == '\n' || b == '\r'
+        .Tag => {
+            if lt && b == '/' {
+                put(mut out, "</")
+                r.before = '/'
+                r.phase = .Text
+                return true
+            }
+            r.phase = .Bare { until, lt: b == '<' }
+            return true
+        }
+    }
+    if !done { return true }
+    r.phase = .Text
+    false
+}
+
+priv fn take_authority(mut r: Redactor, b: u8, masked: bool, mut out: Vec<u8>) -> bool {
+    if b == '@' {
+        if !masked {
+            let colon = std.bytes.find_byte(r.hold, 0, r.hold.len(), ':')
+            if colon < r.hold.len() {
+                r.hold.truncate(colon + 1)
+                flush(mut r, mut out)
+                put(mut out, MASK)
+            } else if r.hold.len() >= 20 {
+                put(mut out, MASK)
+            } else {
+                flush(mut r, mut out)
+            }
+            out.push(b)
+        }
+        r.hold.clear()
+        r.phase = .Authority { masked: true }
+        return true
+    }
+    if b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == '\\' || b == '<' || b == '>' || b == ',' || is_space(b) {
+        flush(mut r, mut out)
+        r.phase = .Text
+        return false
+    }
+    r.hold.push(b)
+    if r.hold.len() > AUTHORITY_MAX {
+        r.hold.clear()
+        put(mut out, MASK)
+        r.phase = .Bare { until: .Pair, lt: false }
+    }
+    true
+}
+
+priv fn end_literal(mut r: Redactor, mut out: Vec<u8>) {
+    let keep = r.hold == b"null" || r.hold == b"true" || r.hold == b"false"
+    if keep { out.append_copy(r.hold) } else { put(mut out, "\"$MASK\"") }
+    r.hold.clear()
+}
+
+/// Masks the headers and the (already decoded) body of one message.
+pub fn redact_side(mut headers: Vec<Header>, mut body: Vec<u8>, content_type: str, keys: Vec<str>) {
+    body = redact_body(body, content_type, keys)
+    for i in 0..headers.len() { headers[i] = redact_header(headers[i], keys) }
+}
+
+/// Masks a whole exchange, the way the recorder did before it stored one.
+pub fn redact_event(mut e: HttpEvent, keys: Vec<str>) {
+    e.path = redact_target(e.path, keys)
+    redact_side(mut e.req_headers, mut e.req_body, header(e.req_headers, "content-type") ?? "", keys)
+    redact_side(mut e.res_headers, mut e.res_body, header(e.res_headers, "content-type") ?? "", keys)
+}

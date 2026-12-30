@@ -1,0 +1,107 @@
+namespace hemostat.core
+
+priv fn contains_all(seq: Vec<u64>, want: Vec<u64>) -> bool {
+    for w in want { if !seq.contains(w) { return false } }
+    true
+}
+
+priv fn upto(n: u64) -> Vec<u64> { [i for i in 0..n] }
+
+/// Shrinks `n` requests against a server that fails when all of `want` arrive.
+priv fn shrink_to(n: u64, want: Vec<u64>, hints: Vec<Vec<u64>>) -> (Vec<u64>, u64) {
+    let s = Shrinker.new(upto(n), hints)
+    while s.next() is .Some(c) { s.report(contains_all(c, want)) }
+    (s.best(), s.tries())
+}
+
+test "five hundred requests shrink to the three that matter" {
+    let (best, tries) = shrink_to(500, [17, 256, 499], [])
+    assert best == [17, 256, 499]
+    assert tries < 200
+}
+
+test "a right hint makes it nearly free and a wrong one costs one try" {
+    let (best, tries) = shrink_to(500, [17, 256, 499], [[17, 256, 499]])
+    assert best == [17, 256, 499] && tries <= 7
+    let (same, _) = shrink_to(500, [17, 256, 499], [[1, 2, 3]])
+    assert same == [17, 256, 499]
+}
+
+test "nothing to shrink" {
+    let (one, tries) = shrink_to(1, [0], [])
+    assert one == [0] && tries == 0
+}
+
+test "property: the result is exactly the needed set when more requests never hide the failure" {
+    verify.property(seed: 3, trials: 300) { mut t =>
+        let n = t.pick(60) + 1
+        let want: Vec<u64> = []
+        for _ in 0..t.pick(5) + 1 {
+            let w = t.pick(n)
+            if !want.contains(w) { want.push(w) }
+        }
+        want.sort()
+        let (best, _) = shrink_to(n, want, [])
+        best == want
+    }
+}
+
+/// A failure that needs `a` and `b`, and `c` too whenever `d` is present: extra requests can hide it.
+priv fn awkward(seq: Vec<u64>, w: Vec<u64>) -> bool {
+    seq.contains(w[0]) && seq.contains(w[1]) && (!seq.contains(w[2]) || seq.contains(w[3]))
+}
+
+test "property: the result is 1-minimal even when requests can hide the failure" {
+    verify.property(seed: 4, trials: 300) { mut t =>
+        let n = t.pick(40) + 4
+        let w: Vec<u64> = [t.pick(n), t.pick(n), t.pick(n), t.pick(n)]
+        t.assume(awkward(upto(n), w))
+        let s = Shrinker.new(upto(n), [])
+        while s.next() is .Some(c) { s.report(awkward(c, w)) }
+        let best = s.best()
+        let ok = awkward(best, w)
+        if best.len() > 1 {
+            for i in 0..best.len() {
+                let less = best.clone()
+                let _ = try less.remove(i)
+                if awkward(less, w) { ok = false }
+            }
+        }
+        ok
+    }
+}
+
+test "dependencies follow ids from response to request" {
+    let ev: Vec<HttpEvent> = [
+        HttpEvent { seq: 1, method: "POST", path: "/users", res_body: std.bytes.of_str(r#"{"id":901,"n":3}"#) },
+        HttpEvent { seq: 2, method: "GET", path: "/health", res_body: std.bytes.of_str(r#"{"ok":true}"#) },
+        HttpEvent { seq: 3, method: "POST", path: "/orders", req_body: std.bytes.of_str(r#"{"user_id":901}"#), res_body: std.bytes.of_str(r#"{"id":"ord-77aa"}"#) },
+        HttpEvent { seq: 4, method: "GET", path: "/noise/3" },
+        HttpEvent { seq: 5, method: "POST", path: "/orders/ord-77aa/pay" },
+    ]
+    let t = Trace { session: Session {}, http: ev }
+    assert dependency_closure(t, 5) == [1, 3, 5]
+    assert dependency_closure(t, 4) == [4]
+}
+
+test "chaos decisions do not depend on what else is replayed" {
+    let p = ChaosPlan { seed: 42, jitter_ms: 50, drop_ppm: 200_000, retry_ppm: 100_000, reorder: 8 }
+    let all = p.order(upto(200))
+    let some = p.order([3, 50, 51, 52, 53, 54, 199])
+    let kept = [s for s in all if some.contains(s)]
+    assert kept == some && all != upto(200)
+    let drops: u64 = 0
+    for s in 0..1000u64 { if p.fate(s).dropped { drops += 1 } }
+    assert drops > 150 && drops < 250
+    assert ChaosPlan { seed: 42 }.order(upto(50)) == upto(50)
+    assert p.fate(9) == p.fate(9) && ChaosPlan { seed: 43, ..p }.order(upto(200)) != all
+}
+
+test "the subject of a request is everything that names the same thing" {
+    let t = Trace { session: Session {} }
+    let paths = ["/carts", "/ping", "/carts/cart-77/items", "/carts/cart-78", "/carts/cart-77/pay", "/carts/cart-77"]
+    for i in 0..paths.len() { t.http.push(HttpEvent { seq: i + 1, method: "POST", path: paths[i].clone() }) }
+    t.http[0].res_body = std.bytes.of_str("{\"id\":\"cart-77\"}")
+    assert dependency_closure(t, 5) == [1, 5]
+    assert same_subject(t, 5) == [1, 3, 5, 6]
+}

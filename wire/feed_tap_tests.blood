@@ -1,0 +1,29 @@
+namespace hemostat.wire
+
+test "reported statements are normalised, timed and credited, however the bytes are cut" {
+    let id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let text = std.bytes.of_str("{\"sql\":\"SELECT * FROM t WHERE a = 'x' AND b = 7\",\"us\":40,\"rows\":3}\n\n{\"sql\":\"DELETE FROM t\",\"traceparent\":\"00-$id-00f067aa0ba902b7-01\",\"extra\":[1]}\r\n{\"sql\":\"half")
+    for step in [1u64, 5, 1000] {
+        let log = Recorder.new(RecorderOptions {})
+        let _ = log.begin([hemostat.core.Header { name: "traceparent", value: "00-$id-00f067aa0ba902b7-01" }])
+        let _ = log.begin([])
+        let t = FeedTap.new()
+        let at: u64 = 0
+        while at < text.len() {
+            let n = std.num.min(step, text.len() - at)
+            t.server(text.view_of()[at..at + n], 100, mut log)
+            at += n
+        }
+        assert [q.query.clone() for q in log.sql] == ["SELECT * FROM t WHERE a = ? AND b = ?", "DELETE FROM t"]
+        assert log.sql[0].parent == .Some(2) && log.sql[0].start_us == 60 && log.sql[0].duration_us == 40 && log.sql[0].rows_affected == 3
+        assert log.sql[1].parent == .Some(1) && log.sql[1].duration_us == 0 && log.unparsed == 0
+    }
+}
+
+test "a line that is no report is counted and the next one still read" {
+    let log = Recorder.new(RecorderOptions {})
+    let t = FeedTap.new()
+    let long = "x".repeat(300_000)
+    t.server(std.bytes.of_str("hello\n{\"sql\":\"$long\"}\n{\"sql\":\"SELECT 1\"}\n"), 9, mut log)
+    assert log.unparsed == 1 && log.sql.len() == 1 && log.sql[0].query == "SELECT ?"
+}

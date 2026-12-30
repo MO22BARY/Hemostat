@@ -1,0 +1,56 @@
+namespace hemostat.wire
+
+/// Plays a session in pieces of `step` bytes; one line per command.
+priv fn play_redis(turns: Vec<(bool, str)>, step: u64) -> str {
+    let log = Recorder.new(RecorderOptions {})
+    let _ = log.begin([])
+    let t = RedisTap.new()
+    for turn in turns {
+        let bytes = std.bytes.of_str(turn.1)
+        let at: u64 = 0
+        while at < bytes.len() {
+            let n = std.num.min(step, bytes.len() - at)
+            let piece = bytes.view_of()[at..at + n]
+            if turn.0 { t.client(piece, 1, mut log) } else { t.server(piece, 5, mut log) }
+            at += n
+        }
+    }
+    let out = ""
+    for q in log.sql { out.push("${q.parent ?? 0} ${q.query} ${q.rows_affected} ${q.duration_us}\n") }
+    if log.unparsed > 0 { out.push("unparsed\n") }
+    out
+}
+
+priv fn cmd(args: Vec<str>) -> str {
+    let out = "*${args.len()}\r\n"
+    for a in args { out.push("$$${a.len()}\r\n$a\r\n") }
+    out
+}
+
+test "commands, a pipeline, nested replies and nulls, however the bytes are cut" {
+    let turns: Vec<(bool, str)> = [
+        (true, cmd(["HELLO", "3", "AUTH", "ada", "hunter2"])), (false, "%1\r\n+server\r\n$$5\r\nredis\r\n"),
+        (true, cmd(["SET", "session:9f", "line\r\nbreak", "EX", "60"])), (false, "+OK\r\n"),
+        (true, "${cmd(["GET", "user:1"])}${cmd(["GET", "user:2"])}${cmd(["LRANGE", "log:a", "0", "-1"])}"),
+        (false, "$$7\r\na\r\nb\r\nc\r\n$$-1\r\n*2\r\n*2\r\n:1\r\n$$0\r\n\r\n#t\r\n"),
+        (true, "ping\r\nDBSIZE\r\n"), (false, "+PONG\r\n>2\r\n+invalidate\r\n*1\r\n+k\r\n:4\r\n"),
+        (true, cmd(["INCR", "n:1"])), (false, "-WRONGTYPE no\r\n"),
+    ]
+    let want = "1 SET session:? ? 1 4\n1 GET user:? 1 4\n1 GET user:? 0 4\n1 LRANGE log:? ? 2 4\n1 DBSIZE 1 4\n1 INCR n:? 0 4\n"
+    for step in [1u64, 2, 3, 7, 1000] { assert play_redis(turns, step) == want }
+}
+
+test "a long value is skipped and a long key is cut" {
+    let big = "x".repeat(100_000)
+    assert play_redis([(true, cmd(["SET", "a:1", big.clone(), "NX"])), (false, "+OK\r\n"), (true, cmd(["GET", big.clone()])), (false, "$$100000\r\n$big\r\n")], 999) == "1 SET a:? ? 1 4\n1 GET ? 1 4\n"
+}
+
+test "a subscription ends the recording of its connection without a complaint" {
+    assert play_redis([(true, cmd(["GET", "a:1"])), (false, "$$-1\r\n"), (true, cmd(["SUBSCRIBE", "news"])), (false, "*3\r\n+subscribe\r\n+news\r\n:1\r\n")], 4) == "1 GET a:? 0 4\n"
+}
+
+test "a stream that is not Redis is let through" {
+    assert play_redis([(true, "\u{16}\u{3}\u{1}hello\r\n")], 100) == "unparsed\n"
+    assert play_redis([(true, cmd(["GET", "a:1"])), (false, "HTTP/1.1 400\r\n")], 100) == "unparsed\n"
+    assert play_redis([(true, "*2\r\n+x\r\n")], 100) == "unparsed\n"
+}

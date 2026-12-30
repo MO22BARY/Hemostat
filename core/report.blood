@@ -1,0 +1,74 @@
+/// The `--out` report: one JSON object per line, ending in a summary. A report without its last
+/// line was cut short and must not be trusted.
+namespace hemostat.core
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ReportLine {
+    Run {
+        version: u64
+        run_id: str
+        trace: str
+        target: str
+        requests: u64
+        chaos: Option<ChaosPlan>
+    }
+    Diff { finding: Finding }
+    Summary {
+        findings: u64
+        /// Replayed requests with at least one finding.
+        requests_changed: u64
+        /// Requests that could not be sent again, and requests a chaos plan lost.
+        skipped: u64
+        dropped: u64
+        sql_before: u64
+        sql_after: u64
+        p50_before_us: u64
+        p50_after_us: u64
+        p95_before_us: u64
+        p95_after_us: u64
+    }
+}
+
+pub struct BadReport { line: u64, why: str }
+
+/// The findings and summary of a complete report.
+pub struct Report {
+    pub run: ReportLine
+    pub findings: Vec<Finding>
+    pub summary: ReportLine
+}
+
+pub fn Report.encode(r: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    line_to(r.run, mut out)
+    for f in r.findings { line_to(.Diff { finding: f.clone() }, mut out) }
+    line_to(r.summary, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn line_to(l: ReportLine, mut out: std.bytes.Bytes) {
+    out.push_str(std.json.encode<ReportLine>(l))
+    out.push_byte('\n')
+}
+
+pub fn Report.parse(text: str) -> Report fails { BadReport } {
+    let run: Option<ReportLine> = .None
+    let summary: Option<ReportLine> = .None
+    let findings: Vec<Finding> = []
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if line.trim().is_empty() { continue }
+        if summary is .Some(_) { fail BadReport { line: n, why: "text after the summary" } }
+        let l = try { std.json.decode<ReportLine>(line)? } catch { std.json.Bad { .. } => fail BadReport { line: n, why: "not a report line" } }
+        match l {
+            .Run { .. } => run = .Some(l.clone())
+            .Diff { finding } => findings.push(finding.clone())
+            .Summary { .. } => summary = .Some(l.clone())
+        }
+    }
+    let .Some(r) = run else { fail BadReport { line: 1, why: "no run line" } }
+    let .Some(s) = summary else { fail BadReport { line: n, why: "no summary: the report is incomplete" } }
+    Report { run: r, findings, summary: s }
+}

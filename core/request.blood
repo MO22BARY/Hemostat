@@ -1,0 +1,48 @@
+/// Turns a recorded exchange back into the bytes of an HTTP/1.1 request.
+namespace hemostat.core
+
+/// Headers that describe one connection or one encoding of the body, never the request itself.
+const PER_HOP: [str; 11] = [
+    "connection", "keep-alive", "proxy-connection", "proxy-authorization", "te", "trailer",
+    "transfer-encoding", "upgrade", "expect", "content-length", "accept-encoding",
+]
+
+/// The request line, headers and body of `e`. Each of `extra` replaces the recorded header of the
+/// same name, which is how a replay gets credentials the recording does not hold.
+pub fn encode_request(e: HttpEvent, extra: Vec<Header>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${e.method} ${e.path} HTTP/1.1\r\n")
+    for h in e.req_headers {
+        let name = std.text.ascii_lower_str(h.name)
+        if is_per_hop(name) || name == std.text.ascii_lower_str(ELIDED) || header(extra, name) is .Some(_) { continue }
+        put_header(h, mut out)
+    }
+    for h in extra { put_header(h, mut out) }
+    // A coding this side can undo, asked for only if the client asked for one.
+    if header(e.req_headers, "accept-encoding") is .Some(_) { out.push_str("Accept-Encoding: gzip\r\n") }
+    let has_body = !e.req_body.is_empty() || e.method == "POST" || e.method == "PUT" || e.method == "PATCH"
+    if has_body { out.push_str("Content-Length: ${e.req_body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(e.req_body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn is_per_hop(name: str) -> bool {
+    for n in PER_HOP { if n == name { return true } }
+    false
+}
+
+priv fn put_header(h: Header, mut out: std.bytes.Bytes) {
+    // A line break here would let a header value write headers of its own.
+    out.push_str(h.name)
+    out.push_str(": ")
+    out.push_str(h.value.replace("\r", " ").replace("\n", " "))
+    out.push_str("\r\n")
+}
+
+/// Why `e` cannot be sent again, or `None` when it can.
+pub fn unsendable(e: HttpEvent) -> Option<str> {
+    if header(e.req_headers, ELIDED) is .Some(why) { return .Some("its body was not recorded ($why)") }
+    if e.status == 101 || e.method == "CONNECT" { return .Some("it switched protocols") }
+    .None
+}

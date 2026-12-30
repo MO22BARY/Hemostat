@@ -1,0 +1,20 @@
+namespace hemostat.core
+
+test "a recorded request goes out with its length recomputed and its credentials replaced" {
+    let e = HttpEvent {
+        seq: 1, method: "POST", path: "/a?b=1", req_body: std.bytes.of_str("hey"),
+        req_headers: [
+            Header { name: "Host", value: "shop" }, Header { name: "Connection", value: "close" },
+            Header { name: "Accept-Encoding", value: "br" }, Header { name: "Authorization", value: "Bearer [REDACTED]" },
+        ],
+    }
+    let sent = std.text.from_utf8_lossy(encode_request(e, [Header { name: "authorization", value: "Bearer x\r\nEvil: 1" }]))
+    assert sent == "POST /a?b=1 HTTP/1.1\r\nHost: shop\r\nauthorization: Bearer x  Evil: 1\r\nAccept-Encoding: gzip\r\nContent-Length: 3\r\n\r\nhey"
+}
+
+test "requests whose body was not kept are not sent" {
+    let e = HttpEvent { seq: 1, method: "PUT", path: "/", req_headers: [Header { name: ELIDED, value: "too long" }] }
+    assert unsendable(e) is .Some(_)
+    e.req_headers = []
+    assert unsendable(e) is .None
+}

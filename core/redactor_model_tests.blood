@@ -1,0 +1,175 @@
+/// The redactor's proof obligations, discharged by exhaustive search in `pkg/verify`.
+///
+/// For each document the model may cut the next chunk at any length, so a finished walk has visited
+/// every possible chunking (2^(n-1) of them, merged into one state per position). Two invariants
+/// hold in every state: nothing written so far contains three bytes in a row of the secret, and a
+/// finished document equals its golden output. The mutants at the end are streaming bugs people
+/// really write, and each must be caught.
+namespace hemostat.core
+
+@derive(Copy, Eq)
+enum StreamBug {
+    None
+    /// Held-back bytes are written at the end of each chunk.
+    FlushAtCut
+    /// The phase is forgotten at the end of each chunk.
+    ForgetAtCut
+    /// Each chunk gets a new redactor.
+    FreshPerChunk
+    /// The backslash count is lost, so an escaped quote split from its backslash closes the string.
+    LoseEscapeAtCut
+}
+
+struct StreamDoc { syntax: Redactor.Syntax, input: str, secret: str, golden: str }
+
+struct StreamModel { docs: Vec<StreamDoc>, bug: StreamBug }
+
+@derive(Eq, Hash)
+struct StreamState { doc: u64, at: u64, machine: Redactor, out: Vec<u8>, done: bool }
+
+/// Feed this many more bytes; 0 finishes.
+@derive(Copy, Eq, Hash)
+struct Cut { n: u64 }
+
+priv fn stream_docs() -> Vec<StreamDoc> {
+    [
+        StreamDoc { syntax: .Auto, secret: "Xq7#Zw9", input: r#"{"a":"b","password":"Xq7#Zw9","n":1}"#, golden: r#"{"a":"b","password":"[REDACTED]","n":1}"# }
+        StreamDoc { syntax: .Auto, secret: "Zw9Kp4", input: r#"{"token":"q\"Zw9Kp4","n":1}"#, golden: r#"{"token":"[REDACTED]","n":1}"# }
+        StreamDoc { syntax: .Auto, secret: "Zw9Kp4", input: r#"{"b":"{\"pwd\":\"q\\\"Zw9Kp4\"}"}"#, golden: r#"{"b":"{\"pwd\":\"[REDACTED]\"}"}"# }
+        StreamDoc { syntax: .Auto, secret: "918273", input: r#"{"pin":918273,"n":1}"#, golden: r#"{"pin":"[REDACTED]","n":1}"# }
+        StreamDoc { syntax: .Auto, secret: "Zw9Kp4", input: r#"{"secret":{"k":["}Zw9Kp4"]},"n":1}"#, golden: r#"{"secret":"[REDACTED]","n":1}"# }
+        StreamDoc { syntax: .Auto, secret: "IOSFODNN7", input: "id AKIAIOSFODNN7 end", golden: "id [REDACTED] end" }
+        StreamDoc { syntax: .Auto, secret: "Zw9.Kp4", input: "sent Bearer Zw9.Kp4 ok", golden: "sent Bearer [REDACTED] ok" }
+        StreamDoc { syntax: .Auto, secret: "Zw9 Kp4", input: "Authorization: Zw9 Kp4\nHost: h", golden: "Authorization: [REDACTED]\nHost: h" }
+        StreamDoc { syntax: .Auto, secret: "Zw9Kp4", input: "pg://ada:Zw9Kp4@db/x", golden: "pg://ada:[REDACTED]@db/x" }
+        StreamDoc { syntax: .Auto, secret: "Zw9<Kp4", input: "<password>Zw9<Kp4</password>", golden: "<password>[REDACTED]</password>" }
+        StreamDoc { syntax: .Auto, secret: "Zw9Kp4", input: "name=\"otp\"\r\n\r\nZw9Kp4\r\n--b", golden: "name=\"otp\"\r\n\r\n[REDACTED]\r\n--b" }
+        StreamDoc { syntax: .Form, secret: "Zw9;Kp4", input: "a=1&u%5Bpassword%5D=Zw9;Kp4&b=2", golden: "a=1&u%5Bpassword%5D=[REDACTED]&b=2" }
+    ]
+}
+
+/// Whether `out` holds any three bytes in a row of `secret`.
+priv fn leaks(out: Vec<u8>, secret: str) -> bool {
+    let s = std.bytes.of_str(secret)
+    for i in 0..s.len() - 2 {
+        let j: u64 = 0
+        while j + 3 <= out.len() {
+            if out[j] == s[i] && out[j + 1] == s[i + 1] && out[j + 2] == s[i + 2] { return true }
+            j += 1
+        }
+    }
+    false
+}
+
+/// What the buggy variant does between chunks.
+priv fn between_chunks(mut m: Redactor, bug: StreamBug, mut out: Vec<u8>) {
+    match bug {
+        .None => {}
+        .FlushAtCut => { out.append_copy(m.hold); m.hold.clear() }
+        .ForgetAtCut => m.phase = start_of(m.syntax)
+        .FreshPerChunk => m.finish(mut out)
+        .LoseEscapeAtCut => if m.phase is .Quoted { quote, level, .. } { m.phase = .Quoted { quote, level, run: 0 } }
+    }
+}
+
+impl verify.Model<StreamState, Cut> for StreamModel {
+    fn init(m: Self, mut out: Vec<StreamState>) {
+        for i in 0..m.docs.len() {
+            out.push(StreamState { doc: i, at: 0, machine: Redactor.new(m.docs[i].syntax), out: [], done: false })
+        }
+    }
+    fn actions(m: Self, s: StreamState, mut out: Vec<Cut>) {
+        if s.done { return }
+        let left = m.docs[s.doc].input.len() - s.at
+        if left == 0 { out.push(Cut { n: 0 }) }
+        for n in 1..=left { out.push(Cut { n }) }
+    }
+    fn step(m: Self, s: StreamState, a: Cut) -> Option<StreamState> {
+        let next = s.clone()
+        let bytes = std.bytes.of_str(m.docs[s.doc].input)
+        if a.n == 0 {
+            next.machine.finish(mut next.out)
+            next.done = true
+        } else {
+            next.machine.feed(bytes.view_of()[s.at..s.at + a.n], mut next.out)
+            next.at += a.n
+            if next.at < bytes.len() { between_chunks(mut next.machine, m.bug, mut next.out) }
+        }
+        .Some(next)
+    }
+    fn check(m: Self, s: StreamState, mut broken: Vec<verify.FailureId>) {
+        if leaks(s.out, m.docs[s.doc].secret) {
+            broken.push(verify.FailureId.invariant("redactor", verify.FailureKind.Custom("leak")))
+        }
+        if s.done && std.text.from_utf8_lossy(s.out) != m.docs[s.doc].golden {
+            broken.push(verify.FailureId.invariant("redactor", verify.FailureKind.Custom("golden")))
+        }
+    }
+}
+
+impl verify.Named<Cut> for StreamModel {
+    fn action_name(_m: Self, a: Cut) -> str { if a.n == 0 { "finish" } else { "feed_${a.n}" } }
+}
+
+priv fn explore_stream(bug: StreamBug) -> verify.Proof<Cut> {
+    verify.spec<StreamModel, StreamState, Cut>(StreamModel { docs: stream_docs(), bug })
+        .try_explore(.{ name: "redactor" }).verdict
+}
+
+test "proof: no chunking of any document leaks its secret or changes the output" {
+    explore_stream(.None).assert_proved()
+}
+
+test "mutation gate: every planted streaming bug is caught" {
+    verify.assert_all_break([
+        verify.breaks("flush at cut", explore_stream(.FlushAtCut), .{}),
+        verify.breaks("forget at cut", explore_stream(.ForgetAtCut), .{}),
+        verify.breaks("fresh per chunk", explore_stream(.FreshPerChunk), .{}),
+        verify.breaks("lose escape at cut", explore_stream(.LoseEscapeAtCut), .{}),
+    ])
+}
+
+const FRAGMENTS: [str; 24] = [
+    "password", "\"", ":", "=", "&", " ", "\\", "{", "}", "[", "]", ",", "<", ">", "/", "://", "@",
+    "Bearer", "sk-", "\n", "token", "x", "%3D", "null",
+]
+
+test "property: arbitrary soups of syntax come out the same however they are cut" {
+    verify.property(seed: 2026, trials: 600) { mut t =>
+        let doc: Vec<u8> = []
+        for _ in 0..t.pick(24) { put(mut doc, FRAGMENTS[t.pick(24)]) }
+        let syntax = if t.bool() { Redactor.Syntax.Form } else { Redactor.Syntax.Auto }
+        let whole = redact(doc, syntax, [])
+        let r = Redactor.new(syntax)
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < doc.len() {
+            let n = std.num.min(t.pick(5) + 1, doc.len() - at)
+            r.feed(doc.view_of()[at..at + n], mut out)
+            at += n
+        }
+        r.finish(mut out)
+        out == whole
+    }
+}
+
+const SHAPES: [(str, str); 9] = [
+    ("{\"password\":\"", "\",\"a\":1}"), ("{\"apiKey\": \"", "\"}"), ("token=", "&a=1"),
+    ("password: ", "\nuser: x"), ("Bearer ", " x"), ("sk-", " x"), ("<secret>", "</secret>"),
+    ("db://u:", "@h/p"), ("{\\\"pwd\\\":\\\"", "\\\"}"),
+]
+
+test "property: a random secret in any known shape never reaches the output" {
+    verify.property(seed: 7, trials: 600) { mut t =>
+        // Digits only: letters could spell part of the mask itself.
+        let secret = ""
+        for _ in 0..t.pick(20) + 4 { secret.push_u64(t.pick(10)) }
+        let shape = SHAPES[t.pick(9)]
+        let doc = "noise "
+        doc.push(shape.0)
+        doc.push(secret)
+        doc.push(shape.1)
+        let out = redact(std.bytes.of_str(doc), .Auto, [])
+        !leaks(out, secret) && std.text.from_utf8_lossy(out).contains(MASK)
+    }
+}

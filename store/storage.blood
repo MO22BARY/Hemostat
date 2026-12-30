@@ -1,0 +1,222 @@
+/// `.trace` files: a SQLite database any SQLite tool can open, with zstd blobs for headers and
+/// bodies. Writes go in short transactions, so a recorder that is killed loses at most the last
+/// moment and leaves a file that still opens.
+namespace hemostat.store
+
+/// Anything that ends the program with exit code 2, in words for the person at the terminal.
+pub struct Failure { message: str }
+
+const SCHEMA: str = "
+CREATE TABLE sessions(id TEXT NOT NULL, created_at INTEGER NOT NULL, target_url TEXT NOT NULL, chaos_seed INTEGER, redacted_verified INTEGER NOT NULL, format INTEGER NOT NULL, chaos_json TEXT, redact_keys TEXT NOT NULL);
+CREATE TABLE http_events(seq_id INTEGER PRIMARY KEY, method TEXT NOT NULL, path TEXT NOT NULL, headers_zstd BLOB, req_body_zstd BLOB, status_code INTEGER NOT NULL, res_headers_zstd BLOB, res_body_zstd BLOB, start_us INTEGER NOT NULL, duration_us INTEGER NOT NULL);
+CREATE TABLE sql_events(seq_id INTEGER PRIMARY KEY, parent_http_seq INTEGER, normalized_query TEXT NOT NULL, start_us INTEGER NOT NULL, duration_us INTEGER NOT NULL, rows_affected INTEGER NOT NULL);
+"
+
+const PAGE: u64 = 500
+
+pub linear struct TraceWriter {
+    priv db: bsqlite.Database
+    priv put_http: bsqlite.Statement
+    priv put_sql: bsqlite.Statement
+    pub http: u64
+    pub sql: u64
+}
+
+/// Creates `path`, which must not exist unless `replace` says it may.
+pub fn TraceWriter.create(path: str, session: hemostat.core.Session, replace: bool) -> TraceWriter needs { std.sys.Fs } fails { Failure } {
+    if std.sys.Fs.exists(path) ?? false {
+        if !replace { fail Failure { message: "$path already exists; pass --force to replace it" } }
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let old = "$path$suffix"
+            if std.sys.Fs.exists(old) ?? false {
+                try { std.sys.Fs.remove(old)? } catch { std.sys.IoError { .. } => fail Failure { message: "cannot replace $path" } }
+            }
+        }
+    }
+    try { create_db(path, session)? } catch { e => fail Failure { message: "cannot write $path: $e" } }
+}
+
+priv fn create_db(path: str, s: hemostat.core.Session) -> TraceWriter needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(path, "")?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    let chaos = if s.chaos is .Some(plan) { text(std.json.encode<hemostat.core.ChaosPlan>(plan)) } else { bsqlite.OwnedVal.Null }
+    let seed = if s.chaos is .Some(plan) { int(plan.seed) } else { bsqlite.OwnedVal.Null }
+    let row: Vec<bsqlite.OwnedVal> = [
+        text(s.id), int(s.created_at), text(s.target_url), move seed, int(if s.redacted_verified { 1 } else { 0 }),
+        int(hemostat.core.TRACE_FORMAT), move chaos, text(std.json.encode<Vec<str>>(s.redact_keys)),
+    ]
+    let _ = db.exec_params("INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?)", row)?
+    let http = db.prepare("INSERT INTO http_events VALUES(?,?,?,?,?,?,?,?,?,?)")?
+    errdefer end(move http, mut db)
+    let sql = db.prepare("INSERT INTO sql_events VALUES(?,?,?,?,?,?)")?
+    TraceWriter { db: move db, put_http: move http, put_sql: move sql, http: 0, sql: 0 }
+}
+
+priv fn int(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+priv fn text(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+
+/// Adds events in one transaction.
+pub fn TraceWriter.append(mut w: TraceWriter, http: Vec<hemostat.core.HttpEvent>, sql: Vec<hemostat.core.SqlEvent>) needs { std.sys.Fs } fails { Failure } {
+    if http.is_empty() && sql.is_empty() { return }
+    try { append_rows(mut w, http, sql)? } catch { e => fail Failure { message: "cannot write the trace: $e" } }
+    w.http += http.len()
+    w.sql += sql.len()
+}
+
+priv fn append_rows(mut w: TraceWriter, http: Vec<hemostat.core.HttpEvent>, sql: Vec<hemostat.core.SqlEvent>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = w.db.exec("BEGIN")?
+    errdefer { let _ = try w.db.exec("ROLLBACK") }
+    for e in http {
+        let row: Vec<bsqlite.OwnedVal> = [
+            int(e.seq), text(e.method), text(e.path),
+            .Blob(hemostat.core.pack(hemostat.core.encode_headers(e.req_headers))), .Blob(hemostat.core.pack(e.req_body)),
+            int(e.status),
+            .Blob(hemostat.core.pack(hemostat.core.encode_headers(e.res_headers))), .Blob(hemostat.core.pack(e.res_body)),
+            int(e.start_us), int(e.duration_us),
+        ]
+        insert(mut w.put_http, mut w.db, move row)?
+    }
+    for q in sql {
+        let row: Vec<bsqlite.OwnedVal> = [
+            int(q.seq), if q.parent is .Some(p) { int(p) } else { .Null }, text(q.query),
+            int(q.start_us), int(q.duration_us), int(q.rows_affected),
+        ]
+        insert(mut w.put_sql, mut w.db, move row)?
+    }
+    let _ = w.db.exec("COMMIT")?
+}
+
+priv fn insert(mut st: bsqlite.Statement, mut db: bsqlite.Database, move row: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let index: u32 = 1
+    for v in move row {
+        st.bind(index, v)?
+        index += 1
+    }
+    let _ = st.step(mut db)?
+    st.reset(mut db)?
+}
+
+pub fn TraceWriter.close(move w: TraceWriter) needs { std.sys.Fs } {
+    let TraceWriter { db, put_http, put_sql, http: _, sql: _ } = move w
+    let d = move db
+    end(move put_http, mut d)
+    end(move put_sql, mut d)
+    bsqlite.Database.close(move d)
+}
+
+priv fn end(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move st.finish(mut db) {
+        .Closed | .Failed(_) => {}
+        .WrongOwner(other) => give_up(move other)
+    }
+}
+
+/// Unreachable: both statements were prepared on the connection they are finished with.
+priv fn give_up(move st: bsqlite.Statement) {
+    let _: () = loop (cur: bsqlite.Statement = move st) {
+        match move cur.release_closed() {
+            .None => break,
+            .Some(still) => {
+                assert_owned(false)
+                continue(move still)
+            }
+        }
+    }
+}
+
+priv fn assert_owned(ok: bool) requires ok {}
+
+/// Writes a whole trace at once.
+pub fn save_trace(path: str, t: hemostat.core.Trace, replace: bool) needs { std.sys.Fs } fails { Failure } {
+    let w = TraceWriter.create(path, t.session, replace)?
+    let done = try w.append(t.http, t.sql)
+    w.close()
+    done?
+}
+
+/// Reads a whole trace, checking its format version and unpacking every blob.
+pub fn load_trace(path: str) -> hemostat.core.Trace needs { std.sys.Fs } fails { Failure } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Failure { message: "$path does not exist" } }
+    try { read_db(path)? } catch {
+        hemostat.core.BadBlob { why } => fail Failure { message: "$path is damaged: $why" }
+        NotATrace { why } => fail Failure { message: "$path is not a trace this version can read: $why" }
+        e => fail Failure { message: "cannot read $path: $e" }
+    }
+}
+
+/// How much a trace holds, without reading its bodies.
+pub struct TraceCounts { pub http: u64, pub sql: u64, pub failed: u64, pub target: str }
+
+pub fn trace_counts(path: str) -> TraceCounts needs { std.sys.Fs } fails { Failure } {
+    try { count_rows(path)? } catch { _ => fail Failure { message: "not a trace this version can read" } }
+}
+
+priv fn count_rows(path: str) -> TraceCounts needs { std.sys.Fs } fails { bsqlite.Error, NotATrace } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let r = db.query("SELECT (SELECT count(*) FROM http_events), (SELECT count(*) FROM sql_events), (SELECT count(*) FROM http_events WHERE status_code >= 500), target_url FROM sessions WHERE format = ${hemostat.core.TRACE_FORMAT}")?
+    if r.rows.is_empty() { fail NotATrace { why: "no session" } }
+    let v = r.rows[0].vals
+    TraceCounts { http: num(v[0]), sql: num(v[1]), failed: num(v[2]), target: string(v[3]) }
+}
+
+priv struct NotATrace { why: str }
+
+priv fn read_db(path: str) -> hemostat.core.Trace needs { std.sys.Fs } fails { bsqlite.Error, NotATrace, hemostat.core.BadBlob } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let found = db.query("SELECT id, created_at, target_url, redacted_verified, format, chaos_json, redact_keys FROM sessions")?
+    if found.rows.len() != 1 { fail NotATrace { why: "it has ${found.rows.len()} sessions" } }
+    let s = found.rows[0].vals
+    if num(s[4]) != hemostat.core.TRACE_FORMAT { fail NotATrace { why: "format ${num(s[4])}, expected ${hemostat.core.TRACE_FORMAT}" } }
+    let chaos = string(s[5])
+    let t = hemostat.core.Trace {
+        session: hemostat.core.Session {
+            id: string(s[0]), created_at: num(s[1]), target_url: string(s[2]), redacted_verified: num(s[3]) != 0,
+            chaos: if chaos.is_empty() { .None } else { (try std.json.decode<hemostat.core.ChaosPlan>(chaos)).ok() },
+            redact_keys: (try std.json.decode<Vec<str>>(string(s[6]))).ok() ?? [],
+        },
+    }
+    let after: i64 = -1
+    while true {
+        let page = db.query_params("SELECT seq_id, method, path, headers_zstd, req_body_zstd, status_code, res_headers_zstd, res_body_zstd, start_us, duration_us FROM http_events WHERE seq_id > ? ORDER BY seq_id LIMIT $PAGE", [.Int(after)])?
+        for row in page.rows {
+            let v = row.vals
+            after = num(v[0]).to_i64()
+            t.http.push(hemostat.core.HttpEvent {
+                seq: num(v[0]), method: string(v[1]), path: string(v[2]),
+                req_headers: hemostat.core.decode_headers(hemostat.core.unpack(blob(v[3]))?)?, req_body: hemostat.core.unpack(blob(v[4]))?,
+                status: num(v[5]),
+                res_headers: hemostat.core.decode_headers(hemostat.core.unpack(blob(v[6]))?)?, res_body: hemostat.core.unpack(blob(v[7]))?,
+                start_us: num(v[8]), duration_us: num(v[9]),
+            })
+        }
+        if page.rows.len() < PAGE { break }
+    }
+    after = -1
+    while true {
+        let page = db.query_params("SELECT seq_id, parent_http_seq, normalized_query, start_us, duration_us, rows_affected FROM sql_events WHERE seq_id > ? ORDER BY seq_id LIMIT $PAGE", [.Int(after)])?
+        for row in page.rows {
+            let v = row.vals
+            after = num(v[0]).to_i64()
+            t.sql.push(hemostat.core.SqlEvent {
+                seq: num(v[0]), parent: if v[1] is .Int(p) { .Some(p.to_u64()) } else { .None }, query: string(v[2]),
+                start_us: num(v[3]), duration_us: num(v[4]), rows_affected: num(v[5]),
+            })
+        }
+        if page.rows.len() < PAGE { break }
+    }
+    t
+}
+
+priv fn num(v: bsqlite.OwnedVal) -> u64 { if v is .Int(n) { n.to_u64() } else { 0 } }
+
+priv fn string(v: bsqlite.OwnedVal) -> str { if v is .Text(b) { std.text.from_utf8_lossy(b) } else { "" } }
+
+priv fn blob(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v {
+        .Blob(b) | .Text(b) => b.clone(),
+        _ => [],
+    }
+}

@@ -1,0 +1,5 @@
+/// Hemostat: a deterministic record/replay proxy with automatic failure shrinking.
+Workspace {
+    toolchain: "0.0.26"
+    members: ["core", "wire", "store", "cli", "gui"]
+}

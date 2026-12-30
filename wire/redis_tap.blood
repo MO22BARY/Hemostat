@@ -1,0 +1,172 @@
+/// Reads the Redis protocol (RESP2 and RESP3) as it passes: which commands ran, how long each took
+/// and how many values came back. Values and passwords are skipped, never stored.
+namespace hemostat.wire
+
+/// Bytes kept of a command name or key, and of a line. The rest is skipped.
+const MAX_ARG: u64 = 256
+const MAX_LINE: u64 = 4096
+/// The server's own limit for one string, and more elements than any command has.
+const MAX_BULK: u64 = 512 * 1024 * 1024
+const MAX_ELEMENTS: u64 = 16 * 1024 * 1024
+
+/// One direction.
+struct Resp {
+    line: Vec<u8> = []
+    /// Bytes left of the string being read, its line end included.
+    skip: u64 = 0
+    /// Strings left of the command, or values left of the reply.
+    left: u64 = 0
+}
+
+/// A command the server has not answered. `shape` is empty for one that is not worth a record.
+struct OwedReply { shape: str, parent: Option<u64>, start_us: u64 }
+
+pub struct RedisTap {
+    priv up: Resp = Resp {}
+    priv down: Resp = Resp {}
+    /// The command being read: the string at hand, its first two strings, and how many it has.
+    priv arg: Vec<u8> = []
+    priv words: Vec<str> = []
+    priv argc: u64 = 0
+    /// The reply being read: whether it answers a command, and how many values it holds.
+    priv is_push: bool = false
+    priv rows: u64 = 0
+    /// Commands waiting for their reply, oldest first from `paid` on.
+    priv owed: Vec<OwedReply> = []
+    priv paid: u64 = 0
+    priv opaque: bool = false
+}
+
+pub fn RedisTap.new() -> RedisTap { RedisTap {} }
+
+/// Bytes from the client.
+pub fn RedisTap.client(mut t: RedisTap, bytes: [u8], now_us: u64, mut log: Recorder) {
+    let at: u64 = 0
+    while at < bytes.len() && !t.opaque {
+        if t.up.skip > 0 {
+            let n = std.num.min(t.up.skip, bytes.len() - at)
+            if t.words.len() < 2 && t.arg.len() < MAX_ARG && t.up.skip > 2 {
+                let text = std.num.min(std.num.min(n, t.up.skip - 2), MAX_ARG - t.arg.len())
+                t.arg.append_copy(bytes[at..at + text].to_vec())
+            }
+            at += n
+            t.up.skip -= n
+            if t.up.skip == 0 { string_done(mut t, now_us, mut log) }
+            continue
+        }
+        let .Some(line) = next_line(mut t.up, bytes, mut at) else { return }
+        if t.up.left > 0 {
+            let len: Option<u64> = if line.starts_with("$") { count_of(line) } else { .None }
+            let .Some(n) = len else { stop_redis(mut t, mut log); return }
+            t.up.skip = n + 2
+        } else if line.starts_with("*") {
+            let .Some(n) = count_of(line) else { stop_redis(mut t, mut log); return }
+            t.up.left = n
+            t.argc = n
+            t.words = []
+        } else if !line.trim().is_empty() {
+            // The inline form a person types into telnet.
+            t.words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+            t.argc = t.words.len()
+            command_done(mut t, now_us, mut log)
+        }
+    }
+}
+
+/// Bytes from the server.
+pub fn RedisTap.server(mut t: RedisTap, bytes: [u8], now_us: u64, mut log: Recorder) {
+    let at: u64 = 0
+    while at < bytes.len() && !t.opaque {
+        if t.down.skip > 0 {
+            let n = std.num.min(t.down.skip, bytes.len() - at)
+            at += n
+            t.down.skip -= n
+            if t.down.skip == 0 { value_done(mut t, now_us, mut log) }
+            continue
+        }
+        let .Some(line) = next_line(mut t.down, bytes, mut at) else { return }
+        let kind: u8 = if line.is_empty() { 0 } else { line.byte(0) }
+        let is_null = kind == '_' || line == "$-1" || line == "*-1"
+        let n = if is_null { Option.Some(0u64) } else { count_of(line) }
+        if t.down.left == 0 {
+            t.down.left = 1
+            t.is_push = kind == '>'
+            t.rows = if is_null || kind == '-' || kind == '!' { 0 } else if is_aggregate(kind) { n ?? 0 } else { 1 }
+        }
+        if is_null || kind == '+' || kind == '-' || kind == ':' || kind == ',' || kind == '#' || kind == '(' {
+            value_done(mut t, now_us, mut log)
+        } else if n is .Some(len) && (kind == '$' || kind == '=' || kind == '!') {
+            t.down.skip = len + 2
+        } else if n is .Some(len) && is_aggregate(kind) {
+            t.down.left += if kind == '%' || kind == '|' { len * 2 } else { len }
+            // An attribute comes before the value it describes and is not one itself.
+            if kind != '|' { value_done(mut t, now_us, mut log) }
+        } else {
+            stop_redis(mut t, mut log)
+        }
+    }
+}
+
+priv fn is_aggregate(kind: u8) -> bool { kind == '*' || kind == '~' || kind == '>' || kind == '%' || kind == '|' }
+
+/// The line that ends in `bytes`, without its line end, or `None` for more input.
+priv fn next_line(mut r: Resp, bytes: [u8], mut at: u64) -> Option<str> {
+    let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+    let room = MAX_LINE - std.num.min(r.line.len(), MAX_LINE)
+    r.line.append_copy(bytes[at..at + std.num.min(end - at, room)].to_vec())
+    at = std.num.min(end + 1, bytes.len())
+    if end == bytes.len() { return .None }
+    let line = std.text.from_utf8_lossy(r.line)
+    r.line.clear()
+    .Some(if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line })
+}
+
+/// The length after a type byte, when it is one the server would accept.
+priv fn count_of(line: str) -> Option<u64> {
+    if line.len() < 2 { return .None }
+    let n = (try std.num.parse_u64(line[1..])).ok()
+    let most = if is_aggregate(line.byte(0)) { MAX_ELEMENTS } else { MAX_BULK }
+    if n is .Some(x) && x <= most { n } else { .None }
+}
+
+priv fn stop_redis(mut t: RedisTap, mut log: Recorder) {
+    log.unparsed += 1
+    t.opaque = true
+}
+
+priv fn string_done(mut t: RedisTap, now_us: u64, mut log: Recorder) {
+    t.up.left -= 1
+    // The name and the key are all that is looked at.
+    if t.words.len() < 2 { t.words.push(std.text.from_utf8_lossy(t.arg)) }
+    t.arg.clear()
+    if t.up.left == 0 { command_done(mut t, now_us, mut log) }
+}
+
+priv fn command_done(mut t: RedisTap, now_us: u64, mut log: Recorder) {
+    let name = t.words[0].clone()
+    let first = if t.words.len() > 1 { t.words[1].clone() } else { "" }
+    let .Some(shape) = hemostat.core.normalize_redis(name, first, t.argc - 1) else { stop_redis(mut t, mut log); return }
+    let verb = shape.split(" ")[0].clone()
+    if verb == "MONITOR" || verb == "SUBSCRIBE" || verb == "PSUBSCRIBE" || verb == "SSUBSCRIBE" || verb == "SYNC" || verb == "PSYNC"
+        || (verb == "CLIENT" && std.text.eq_ignore_ascii_case(first, "reply")) {
+        // From here on messages no longer pair up with commands, and none belongs to a request.
+        t.opaque = true
+        return
+    }
+    // What a client library sends to set up a connection is not work the request asked for.
+    let is_setup = verb == "HELLO" || verb == "AUTH" || verb == "CLIENT" || verb == "SELECT" || verb == "PING"
+    t.owed.push(OwedReply { shape: if is_setup { "" } else { shape }, parent: if is_setup { .None } else { log.owner("") }, start_us: now_us })
+}
+
+/// One value ended; the reply does too when it was the last.
+priv fn value_done(mut t: RedisTap, now_us: u64, mut log: Recorder) {
+    t.down.left -= 1
+    if t.down.left > 0 || t.is_push || t.paid >= t.owed.len() { return }
+    let shape = t.owed[t.paid].shape.clone()
+    if !shape.is_empty() { log.add_sql(t.owed[t.paid].parent, shape, t.owed[t.paid].start_us, now_us, t.rows) }
+    t.paid += 1
+    if t.paid == t.owed.len() {
+        t.owed.clear()
+        t.paid = 0
+    }
+}

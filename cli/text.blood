@@ -1,0 +1,96 @@
+/// Reports as people read them.
+namespace hemostat.cli
+
+/// Kinds of change shown before the rest are only counted.
+const SHOWN: u64 = 30
+
+pub fn report_text(r: hemostat.core.Report) -> str {
+    let out = ""
+    let faults = false
+    if r.run is .Run { trace, target, requests, chaos, .. } {
+        out.push("$trace against $target: ${hemostat.core.count(requests, "request")}\n")
+        faults = chaos is .Some(_)
+        if chaos is .Some(p) { out.push("faults from seed ${p.seed}: ${plan_text(p)}\n") }
+    }
+    // The same change on fifty calls to one endpoint is one line that says fifty.
+    let groups: Map<str, Vec<hemostat.core.Finding>> = Map.new()
+    let order: Vec<str> = []
+    for f in r.findings {
+        let same = if f.kind is .Status { "${f.before}>${f.after}" } else { any_index(f.path) }
+        let key = "${f.endpoint}\n${f.kind}\n$same"
+        if !groups.contains(key) { order.push(key.clone()) }
+        let at = groups.ensure_default(move key)
+        groups.push_at(at, f.clone())
+    }
+    // Stable, so an endpoint's changes stay in the order they were found.
+    order.sort_by { a, b => a.split("\n")[0].cmp(b.split("\n")[0]) }
+    let last = ""
+    for i in 0..order.len() {
+        if i == SHOWN {
+            out.push("\n${order.len() - SHOWN} more kinds of change; --out FILE keeps them all\n")
+            break
+        }
+        let same = groups.lookup(order[i]) ?? []
+        let f = same[0].clone()
+        if f.endpoint != last { out.push("\n${f.endpoint}\n") }
+        last = f.endpoint.clone()
+        out.push("  ${finding_text(f)}")
+        if f.seq is .Some(seq) { out.push(if same.len() == 1 { "  (#$seq)" } else { "  (${same.len()} times, first #$seq)" }) }
+        out.push("\n")
+    }
+    if r.summary is .Summary { findings, requests_changed, skipped, dropped, sql_before, sql_after, p50_before_us, p50_after_us, p95_before_us, p95_after_us } {
+        out.push("\n")
+        out.push(if findings == 0 && faults { "nothing broke" } else if findings == 0 { "no differences" } else { "${hemostat.core.count(findings, "difference")} in ${hemostat.core.count(requests_changed, "request")}" })
+        if skipped > 0 { out.push(", ${hemostat.core.count(skipped, "request")} could not be sent again") }
+        if dropped > 0 { out.push(", $dropped lost on purpose") }
+        out.push("\n")
+        if sql_after > 0 { out.push("statements  $sql_before -> $sql_after\n") }
+        out.push("latency     p50 ${ms(p50_before_us)} -> ${ms(p50_after_us)}   p95 ${ms(p95_before_us)} -> ${ms(p95_after_us)}\n")
+    }
+    out
+}
+
+/// `$.items[3].name` as `$.items[*].name`, so a change to every element is one kind of change.
+priv fn any_index(path: str) -> str {
+    let out = ""
+    let inside = false
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let digit = c >= '0' && c <= '9'
+        if inside && digit { continue }
+        if inside && c == ']' && path.byte(i - 1) != '[' { out.push("*") }
+        inside = c == '['
+        out.push(path[i..i + 1])
+    }
+    out
+}
+
+pub fn finding_text(f: hemostat.core.Finding) -> str {
+    match f.kind {
+        .Status => "status ${f.before} -> ${f.after}",
+        .NoResponse => "no answer (was ${f.before})",
+        .Header => "header ${f.path}: ${shown_value(f.before)} -> ${shown_value(f.after)}",
+        .JsonAdded => "${f.path} added: ${f.after}",
+        .JsonRemoved => "${f.path} removed (was ${f.before})",
+        .JsonChanged => if f.before.is_empty() { "${f.after}" } else { "${f.path}: ${f.before} -> ${f.after}" },
+        .JsonType => "${f.path} changed type: ${f.before} -> ${f.after}",
+        .Body => "body: ${shown_value(f.before)} -> ${shown_value(f.after)}",
+        .NPlusOne => "query now runs ${f.after} times (was ${f.before}): ${f.path}",
+        .Latency => "${f.path} ${f.before} -> ${f.after}",
+    }
+}
+
+priv fn shown_value(s: str) -> str { if s.is_empty() { "(none)" } else { s.clone() } }
+
+pub fn plan_text(p: hemostat.core.ChaosPlan) -> str {
+    let out = ""
+    if p.jitter_ms > 0 { out.push("up to ${p.jitter_ms} ms delay, ") }
+    if p.drop_ppm > 0 { out.push("${percent(p.drop_ppm)} lost, ") }
+    if p.retry_ppm > 0 { out.push("${percent(p.retry_ppm)} sent twice, ") }
+    if p.reorder > 0 { out.push("moved by up to ${p.reorder} places, ") }
+    if out.is_empty() { "none" } else { out[0..out.len() - 2].clone() }
+}
+
+priv fn percent(ppm: u64) -> str { "${ppm / 10_000}.${pad(ppm % 10_000 / 100)}%" }
+priv fn ms(us: u64) -> str { "${us / 1000}.${pad(us % 1000 / 10)} ms" }
+priv fn pad(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

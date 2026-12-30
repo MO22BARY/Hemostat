@@ -1,0 +1,51 @@
+/// Statements a server reports about itself. SQLite runs inside the application, so there is no
+/// connection to stand in; a hook in the application sends one JSON object per line instead.
+namespace hemostat.wire
+
+/// Longest line read. A longer one is dropped whole.
+const MAX_REPORT: u64 = 256 * 1024
+
+@derive(std.Json)
+priv struct Reported {
+    sql: str
+    /// How long the statement took, in microseconds.
+    us: Option<u64>
+    rows: Option<u64>
+    traceparent: Option<str>
+}
+
+pub struct FeedTap {
+    priv line: Vec<u8> = []
+    priv too_long: bool = false
+}
+
+pub fn FeedTap.new() -> FeedTap { FeedTap {} }
+
+/// Bytes from the application. A line that is not a report is skipped, and counted once per piece
+/// of input that has one.
+pub fn FeedTap.server(mut t: FeedTap, bytes: [u8], now_us: u64, mut log: Recorder) {
+    let at: u64 = 0
+    let bad = false
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        if t.line.len() + (end - at) > MAX_REPORT { t.too_long = true }
+        if !t.too_long { t.line.append_copy(bytes[at..end].to_vec()) }
+        at = end + 1
+        if end == bytes.len() { break }
+        let text = std.text.from_utf8_lossy(t.line)
+        if t.too_long { bad = true }
+        else if !text.trim().is_empty() {
+            match try std.json.decode<Reported>(text) {
+                .Ok(r) => {
+                    let q = hemostat.core.normalize_sql(std.bytes.of_str(r.sql))
+                    let took = std.num.min(r.us ?? 0, now_us)
+                    log.add_sql(log.owner(r.traceparent ?? q.traceparent ?? ""), q.shape, now_us - took, now_us, r.rows ?? 0)
+                }
+                .Err(_) => bad = true
+            }
+        }
+        t.line.clear()
+        t.too_long = false
+    }
+    if bad { log.unparsed += 1 }
+}

@@ -1,0 +1,133 @@
+namespace hemostat.core
+
+priv fn answer(status: u64, body: str) -> HttpEvent {
+    HttpEvent { seq: 7, method: "GET", path: "/users/42?x=1", status, res_body: std.bytes.of_str(body) }
+}
+
+/// `kind path before after` of every finding, one per line.
+priv fn found(a: HttpEvent, b: HttpEvent, ignore: Vec<str>) -> str {
+    let out = ""
+    for f in diff_http(a, b, DiffOptions { ignore_fields: ignore.clone() }) {
+        out.push("${f.kind} ${f.path} ${f.before} ${f.after}\n")
+    }
+    out
+}
+
+test "an equal answer has no findings, whatever its spelling" {
+    assert found(answer(200, r#"{"a":1,"b":[1,2]}"#), answer(200, r#"{ "b" : [1.0,2], "a":1 }"#), []) == ""
+}
+
+test "status and missing answers" {
+    let f = diff_http(answer(200, ""), answer(500, ""), DiffOptions {})
+    assert f.len() == 1 && f[0].kind == .Status && f[0].before == "200" && f[0].after == "500"
+    assert f[0].endpoint == "GET /users/:id" && f[0].seq == .Some(7)
+    let g = diff_http(answer(200, "x"), answer(0, ""), DiffOptions {})
+    assert g.len() == 1 && g[0].kind == .NoResponse
+}
+
+test "json cells" {
+    let a = answer(200, r#"{"u":{"name":"Ada","age":36},"k":1,"n":"5"}"#)
+    let b = answer(200, r#"{"u":{"name":"Bob","mail":"b"},"k":1,"n":5}"#)
+    let f = diff_http(a, b, DiffOptions {})
+    assert f.len() == 4
+    assert f[0].kind == .JsonChanged && f[0].path == "$.u.name" && f[0].before == "\"Ada\"" && f[0].after == "\"Bob\""
+    assert f[1].kind == .JsonRemoved && f[1].path == "$.u.age"
+    assert f[2].kind == .JsonAdded && f[2].path == "$.u.mail"
+    assert f[3].kind == .JsonType && f[3].path == "$.n"
+}
+
+test "one inserted element is one finding" {
+    let f = diff_http(answer(200, "[1,2,3,4]"), answer(200, "[9,1,2,3,4]"), DiffOptions {})
+    assert f.len() == 1 && f[0].kind == .JsonAdded && f[0].path == "$[0]"
+}
+
+test "ignored names and paths" {
+    let a = answer(200, r#"{"timestamp":1,"m":{"timestamp":2,"id":3},"id":4}"#)
+    let b = answer(200, r#"{"timestamp":9,"m":{"id":8},"id":5}"#)
+    let f = diff_http(a, b, DiffOptions { ignore_fields: ["timestamp", "$.m.id"] })
+    assert f.len() == 1 && f[0].path == "$.id"
+    assert diff_http(answer(200, r#"[{"id":1,"v":2}]"#), answer(200, r#"[{"id":5,"v":2}]"#), DiffOptions { ignore_fields: ["id"] }).is_empty()
+}
+
+test "long ids are compared by digits, not rounded" {
+    let f = diff_http(answer(200, r#"{"id":9007199254740993}"#), answer(200, r#"{"id":9007199254740992}"#), DiffOptions {})
+    assert f.len() == 1
+}
+
+test "a body with thousands of changes is summed up" {
+    let a = "["
+    let b = "["
+    for i in 0..300u64 { a.push("$i,"); b.push("${i + 1000},") }
+    a.push("0]")
+    b.push("0]")
+    let f = diff_http(answer(200, a), answer(200, b), DiffOptions {})
+    assert f.len() == 51 && f[50].after == "250 more differences"
+}
+
+test "text bodies and headers" {
+    let a = answer(200, "hello")
+    let b = answer(200, "hullo")
+    b.res_headers.push(Header { name: "Content-Type", value: "text/html" })
+    b.res_headers.push(Header { name: "Date", value: "now" })
+    let f = diff_http(a, b, DiffOptions {})
+    assert f.len() == 2 && f[0].kind == .Header && f[0].path == "content-type" && f[1].kind == .Body
+}
+
+priv fn queries(q: str, n: u64) -> Vec<SqlEvent> { [SqlEvent { seq: i, query: q.clone() } for i in 0..n] }
+
+test "a query that starts repeating is an N+1; one new query is not" {
+    let r = answer(200, "")
+    let f = diff_sql(r, queries("SELECT a", 1), queries("SELECT a", 25), DiffOptions {})
+    assert f.len() == 1 && f[0].kind == .NPlusOne && f[0].before == "1" && f[0].after == "25"
+    assert diff_sql(r, queries("SELECT a", 1), queries("SELECT b", 1), DiffOptions {}).is_empty()
+    assert diff_sql(r, queries("SELECT a", 25), queries("SELECT a", 25), DiffOptions {}).is_empty()
+    assert diff_sql(r, queries("SELECT a", 25), queries("SELECT a", 1), DiffOptions {}).is_empty()
+}
+
+priv fn timed(us: u64, n: u64) -> Vec<HttpEvent> {
+    [HttpEvent { seq: i, method: "GET", path: "/a/$i", duration_us: us + i } for i in 0..n]
+}
+
+test "latency needs a real ratio, a real gap and enough samples" {
+    assert diff_latency(timed(10_000, 20), timed(20_000, 20), DiffOptions {}).len() == 2
+    assert diff_latency(timed(10_000, 20), timed(12_000, 20), DiffOptions {}).is_empty()
+    assert diff_latency(timed(100, 20), timed(4_000, 20), DiffOptions {}).is_empty()
+    assert diff_latency(timed(10_000, 3), timed(20_000, 3), DiffOptions {}).is_empty()
+    let q = quantiles([5, 1, 4, 2, 3])
+    assert q.p50 == 3 && q.p95 == 5
+}
+
+/// A random JSON value of bounded depth.
+priv fn any_json(mut t: std.Tape, depth: u64) -> str {
+    let pick = t.pick(if depth == 0 { 5 } else { 7 })
+    match pick {
+        0 => "null"
+        1 => "${t.pick(50)}"
+        2 => "\"${["a", "é", "日本", "\\n", ""][t.pick(5)]}\""
+        3 => "true"
+        4 => "-1.5"
+        5 => {
+            let out = "["
+            for i in 0..t.pick(4) { if i > 0 { out.push(",") }; out.push(any_json(mut t, depth - 1)) }
+            out.push("]")
+            out
+        }
+        _ => {
+            let out = "{"
+            for i in 0..t.pick(4) { if i > 0 { out.push(",") }; out.push("\"k$i\":${any_json(mut t, depth - 1)}") }
+            out.push("}")
+            out
+        }
+    }
+}
+
+test "property: a value never differs from itself, and a diff is found both ways or neither" {
+    verify.property(seed: 5, trials: 500) { mut t =>
+        let a = answer(200, any_json(mut t, 3))
+        let b = answer(200, any_json(mut t, 3))
+        let ab = diff_http(a, b, DiffOptions {})
+        let ba = diff_http(b, a, DiffOptions {})
+        diff_http(a, a, DiffOptions {}).is_empty() && ab.is_empty() == ba.is_empty()
+            && (ab.is_empty() == (a.res_body == b.res_body))
+    }
+}
