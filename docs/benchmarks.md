@@ -25,7 +25,7 @@ Every tool can carry this one.
 ## Reading the numbers
 
 - GoReplay copies packets off the network interface instead of standing in the path, so it adds almost no latency. If you only need to copy traffic, that is the better design.
-- GoReplay missed 41 to 53 exchanges per run at the lower rate, as many as there were connections. They are probably the last one on each, still held when it was stopped.
+- GoReplay missed 41 to 53 exchanges per run at the lower rate, about as many as there were connections. They are probably the last one on each, still held when it was stopped.
 - mitmproxy does much more than record, TLS interception and scripting among it.
 - mitmproxy's latency at the lower rate varied a lot: its three runs had a p50 of 2.5, 3.0 and 118 ms.
 - zstd makes headers and bodies 3.0 times smaller (1,838,813 to 616,969 bytes for 1,501 exchanges). Each is packed alone, so that one request can be read without the rest.
