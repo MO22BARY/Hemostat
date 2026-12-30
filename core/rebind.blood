@@ -7,24 +7,22 @@ namespace hemostat.core
 pub struct Rebinder {
     /// Recorded value to live value.
     priv values: Map<str, str>
-    /// Live cookies by name.
+    /// The last live cookie of each name, for the ones the recording holds only as `[REDACTED]`.
     priv cookies: Map<str, str>
+    /// Recorded `name=value` to live value. Two users hold cookies of the same name, so a name
+    /// alone does not say whose it is.
+    priv issued: Map<str, str>
     /// Live values of redacted JSON fields, by field name.
     priv secrets: Map<str, str>
     /// The last token a response handed out, for `Authorization: Bearer [REDACTED]`.
     priv bearer: Option<str> = .None
 }
 
-pub fn Rebinder.new() -> Rebinder { Rebinder { values: Map.new(), cookies: Map.new(), secrets: Map.new() } }
+pub fn Rebinder.new() -> Rebinder { Rebinder { values: Map.new(), cookies: Map.new(), issued: Map.new(), secrets: Map.new() } }
 
 /// Pairs what the recorded response held with what the live one holds in the same place.
 pub fn Rebinder.learn(mut r: Rebinder, recorded: HttpEvent, live: HttpEvent) {
-    for h in live.res_headers {
-        if !std.text.eq_ignore_ascii_case(h.name, "set-cookie") { continue }
-        let pair = h.value.split(";")[0].clone()
-        let at = pair.find("=") ?? pair.len()
-        if at < pair.len() { r.cookies.insert(pair[0..at].trim().clone(), pair[at + 1..].clone()) }
-    }
+    learn_cookies(mut r, recorded, live)
     if header(recorded.res_headers, "location") is .Some(a) && header(live.res_headers, "location") is .Some(b) {
         let x = target_parts(a)
         let y = target_parts(b)
@@ -35,6 +33,62 @@ pub fn Rebinder.learn(mut r: Rebinder, recorded: HttpEvent, live: HttpEvent) {
     let a = (try std.json.Value.parse_bytes(recorded.res_body)).ok()
     let b = (try std.json.Value.parse_bytes(live.res_body)).ok()
     if a is .Some(x) && b is .Some(y) { learn_json(mut r, x, y, "") }
+}
+
+priv fn learn_cookies(mut r: Rebinder, recorded: HttpEvent, live: HttpEvent) {
+    let sent = header(recorded.req_headers, "cookie") ?? ""
+    let then = set_cookies(recorded)
+    let now = set_cookies(live)
+    for c in now {
+        r.cookies.insert(c.name.clone(), c.value.clone())
+        // A server that knew the recorded cookie then may replace it now; it is still that user's.
+        if cookie_named(then, c.name) is .Some(v) { issue(mut r, c.name, v, c.value) }
+        else if cookie_named(cookies_in(sent), c.name) is .Some(v) { issue(mut r, c.name, v, c.value) }
+    }
+    // The other way round: renewed in the recording, kept by the live server.
+    for c in then {
+        if cookie_named(now, c.name) is .Some(_) { continue }
+        if cookie_named(cookies_in(sent), c.name) is .Some(v) {
+            issue(mut r, c.name, c.value, r.issued.lookup("${c.name}=$v") ?? v)
+        }
+    }
+}
+
+priv fn issue(mut r: Rebinder, name: str, recorded: str, live: str) {
+    if recorded != MASK && !recorded.is_empty() { r.issued.insert("$name=$recorded", live.clone()) }
+}
+
+/// The cookies of a `Cookie` header, in `Header`s for want of a better pair.
+priv fn cookies_in(value: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for part in value.split(";") {
+        let p = part.trim()
+        let at = p.find("=") ?? p.len()
+        if at == p.len() { continue }
+        let name = p[0..at].clone()
+        let given = p[at + 1..].clone()
+        out.push(Header { name: name, value: given })
+    }
+    out
+}
+
+/// The cookies `e` sets. An answer may set one twice, and a browser keeps the last.
+priv fn set_cookies(e: HttpEvent) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in e.res_headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "set-cookie") { continue }
+        for c in cookies_in(h.value.split(";")[0]) {
+            out.retain(|o| o.name != c.name)
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Cookie names are case-sensitive, so this is not `header`.
+priv fn cookie_named(cookies: Vec<Header>, name: str) -> Option<str> {
+    for c in cookies { if c.name == name { return .Some(c.value.clone()) } }
+    .None
 }
 
 priv fn learn_json(mut r: Rebinder, a: std.json.Value, b: std.json.Value, key: str) {
@@ -161,7 +215,9 @@ priv fn fill_cookies(r: Rebinder, value: str) -> str {
         let p = part.trim()
         let at = p.find("=") ?? p.len()
         if !out.is_empty() { out.push("; ") }
-        if r.cookies.lookup(p[0..at]) is .Some(v) { out.push("${p[0..at]}=$v") } else { out.push(p) }
+        // Only a masked cookie is filled by name. A readable one that has no live twin goes out as recorded.
+        let live = if p.ends_with("=$MASK") { r.cookies.lookup(p[0..at]) } else { r.issued.lookup(p) }
+        if live is .Some(v) { out.push("${p[0..at]}=$v") } else { out.push(p) }
     }
     out
 }
