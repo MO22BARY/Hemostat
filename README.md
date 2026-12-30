@@ -16,9 +16,7 @@
 
 <br>
 
-<a href="https://github.com/MO22BARY/hemostat/raw/main/assets/film.mp4"><img src="assets/film.gif" alt="A glowing red 500 bleeds. A drop falls, two jaws shut on it, and the mark becomes the word hemostat." width="900"></a>
-
-[Download the film](https://github.com/MO22BARY/hemostat/raw/main/assets/film.mp4) (45 seconds, with sound)
+https://github.com/user-attachments/assets/e8f35706-5bf0-4c65-985b-33d8c7bce491
 
 </div>
 
