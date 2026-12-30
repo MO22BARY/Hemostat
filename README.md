@@ -118,7 +118,7 @@ POST /carts/:id/pay answered 500
 Commit a recording, and the GitHub Action replays it against each pull request's build:
 
 ```yaml
-- uses: MO22BARY/hemostat@v0.1.0
+- uses: MO22BARY/hemostat@v0.1.1
   with:
     trace: tests/session.trace
     target: http://127.0.0.1:3000

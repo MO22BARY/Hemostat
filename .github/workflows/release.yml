@@ -1,6 +1,6 @@
 name: release
 
-# Push a tag such as v0.1.0 to build, checksum and publish. A manual run, and a pull request that
+# Push a tag such as v0.1.1 to build, checksum and publish. A manual run, and a pull request that
 # changes how releases are built, build without publishing.
 on:
   pull_request:

@@ -1,7 +1,7 @@
 /// The `hemostat` command: files, terminal, signals and the MCP server around the two other packages.
 Package {
     name: "hemostat"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "hemostat.cli.main"
     deps: [
         Dep { name: "hemostat_core", caps: [] }
