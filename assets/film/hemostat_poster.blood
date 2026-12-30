@@ -1,0 +1,207 @@
+/// Hemostat poster. A status 500 bleeds down the sheet until the clamp catches the drop.
+/// Two layouts from one source: a tall print, and a wide card when the canvas is wider than tall.
+namespace bloodshot.hemostat_poster
+
+priv const TITLE: u8 = 16u8
+priv const MONO: u8 = 17u8
+
+priv const GROUND: ui.Color = ui.Color.srgb(8u8, 5u8, 6u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(255u8, 58u8, 44u8, 1.0)
+priv const HOT: ui.Color = ui.Color.srgb(255u8, 226u8, 214u8, 1.0)
+
+priv const JAW: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><path fill='#ff3a2c' d='M2 0H8Q10 0 10 2V12H13.5Q15.6 12 14.6 13.8A8.8 8.8 0 0 0 14.6 26.2Q15.6 28 13.5 28H10V38Q10 40 8 40H2Q0 40 0 38V2Q0 0 2 0Z'/><path fill='#ff3a2c' transform='matrix(-1 0 0 1 40 0)' d='M2 0H8Q10 0 10 2V12H13.5Q15.6 12 14.6 13.8A8.8 8.8 0 0 0 14.6 26.2Q15.6 28 13.5 28H10V38Q10 40 8 40H2Q0 40 0 38V2Q0 0 2 0Z'/></svg>"
+
+priv fn dice(i: u64, salt: u64) -> f32 {
+    let x = (i * 2654435761u64 + salt * 40503u64 + 97u64) % 4294967296u64
+    let y = (x ^ (x >> 13u64)) * 1274126177u64 % 4294967296u64
+    ((y ^ (y >> 16u64)) % 10000u64).to_f32() / 10000.0
+}
+
+priv fn cap(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let p = [ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w, y), ui.canvas.Pt.new(x + w, y + h), ui.canvas.Pt.new(x, y + h)]
+    st.fill_polygon(p, ink, 1.0)
+}
+
+priv fn drop(mut st: bloodshot.Stage, x: f32, y: f32, r: f32, tail: f32, ink: ui.Color) {
+    let pts: Vec<ui.canvas.Pt> = []
+    for i in 0..96 {
+        let u = i.to_f32() / 96.0 * std.f32.TAU
+        let c = std.f32.cos(u)
+        let slim = std.f32.pow(std.f32.abs(std.f32.sin(u * 0.5)) + 0.0001, 1.15 * tail)
+        let up = (1.0 + c) * 0.5
+        pts.push(ui.canvas.Pt.new(x + std.f32.sin(u) * r * slim, y - c * r - up * up * up * r * 0.9 * tail))
+    }
+    st.fill_polygon(pts, ink, 1.0)
+}
+
+/// A drip that thins as it runs and ends in a bead.
+priv fn drip(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, len: f32) {
+    let foot = w * 0.62
+    let p = [
+        ui.canvas.Pt.new(x - w * 0.5, y), ui.canvas.Pt.new(x + w * 0.5, y)
+        ui.canvas.Pt.new(x + foot * 0.5, y + len), ui.canvas.Pt.new(x - foot * 0.5, y + len)
+    ]
+    st.fill_polygon(p, RED, 1.0)
+    drop(mut st, x, y + len, w * 0.56, 0.9, RED)
+}
+
+pub struct Poster {
+    code: bloodshot.DisplayLine
+    word: bloodshot.DisplayLine
+    card_word: bloodshot.DisplayLine
+    jaws: bloodshot.SvgDocument
+    mono_em: f32
+}
+
+priv fn new_poster() -> Poster needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file("assets/fonts/anton.ttf", TITLE) || !bloodshot.register_font_file("assets/fonts/jetbrains-mono-800.ttf", MONO) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, "a font is missing from assets/fonts")
+    }
+    let big = bloodshot.DisplayFace { slot: TITLE, size_pt: 418.0, tracking_em: -0.004, shape_scale: .Some(1.0) }
+    let name = bloodshot.DisplayFace { slot: MONO, size_pt: 101.0, tracking_em: -0.03, shape_scale: .Some(1.0) }
+    Poster {
+        code: bloodshot.DisplayLine.shape("500", big)?
+        word: bloodshot.DisplayLine.shape("hemostat", name)?
+        card_word: bloodshot.DisplayLine.shape("hemostat", bloodshot.DisplayFace { size_pt: 88.0, ..name })?
+        jaws: bloodshot.parse_svg(JAW)?
+        mono_em: bloodshot.exact_advance("0000000000", 100.0, MONO) / 1000.0
+    }
+}
+
+priv fn mark(p: Poster, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, x: f32, y: f32, size: f32) {
+    let rect = ui.Rect.new(x - size * 0.5, y - size * 0.5, size, size)
+    bloodshot.draw_svg(mut v, mut st, p.jaws, bloodshot.SvgStyle { key: "mark", rect, tolerance: 0.02 }) ?? ()
+}
+
+/// One line of mono text. Words between bars sit on a red block: "a |b| c".
+priv fn line(p: Poster, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, y: f32, size: f32) {
+    let em = p.mono_em * size
+    let at = x
+    let block = false
+    let from: u64 = 0
+    for i in 0..text.len + 1 {
+        if i == text.len || text.byte(i) == '|' {
+            let part = text[from..i]
+            let w = part.len.to_f32() * em
+            if part.len > 0 {
+                if block { cap(mut st, at - em * 0.28, y - size * 0.10, w + em * 0.56, size * 1.46, RED) }
+                let style = bloodshot.TypeStyle.new(size, MONO, if block { GROUND } else { HOT })
+                st.type_line(mut v, "$key$from", part, bloodshot.StyledTextSpec { x: at, y, style })
+            }
+            at = at + w
+            block = !block
+            from = i + 1
+        }
+    }
+}
+
+priv fn tall(p: Poster, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let sole: f32 = 404.0
+    p.code.draw(mut st, bloodshot.DisplaySpot { x: 320.0, y: sole, ink: RED })
+    let left = 320.0 - p.code.width_pt * 0.5
+    let long: [f32; 9] = [58.0, 186.0, 34.0, 84.0, 0.0, 38.0, 66.0, 226.0, 104.0]
+    for i in 0..9 {
+        if i == 4 { continue }
+        let x = left + p.code.cluster_mid_x(i / 3) + ((i % 3).to_f32() - 1.0) * 42.0 + 14.0 * (dice(i, 21u64) - 0.5)
+        drip(mut st, x, sole - 30.0, 13.0 + 9.0 * dice(i, 23u64), 40.0 + long[i])
+    }
+    // The middle drip is the one that gets caught.
+    let cy: f32 = 622.0
+    let cx = left + p.code.cluster_mid_x(1)
+    drip(mut st, cx, sole - 30.0, 22.0, 108.0)
+    drop(mut st, cx, cy, 25.0, 0.0, HOT)
+    mark(p, mut st, mut v, cx, cy, 156.0)
+
+    let feet: f32 = 808.0
+    p.word.draw(mut st, bloodshot.DisplaySpot { x: 320.0, y: feet, ink: HOT })
+}
+
+priv fn tall_lines(p: Poster, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    let x = 320.0 - p.word.width_pt * 0.5 + 8.0
+    line(p, mut st, mut v, "a", "|records| API traffic.", x, 838.0, 17.0)
+    line(p, mut st, mut v, "b", "|replays| it on the next build.", x, 869.0, 17.0)
+    line(p, mut st, mut v, "c", "|shrinks| 500 requests to the 3 that break it.", x, 900.0, 17.0)
+}
+
+priv fn wide(p: Poster, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    // Drips from the top edge; the clamp holds the drop that would have fallen.
+    for i in 0..15 {
+        let x = 22.0 + 42.6 * i.to_f32() + 16.0 * (dice(i, 61u64) - 0.5)
+        let near = 1.0 - ui.clamp01(std.f32.abs(x - 94.0) / 60.0)
+        let len = (12.0 + 66.0 * dice(i, 63u64) * dice(i, 65u64)) * (1.0 - near)
+        drip(mut st, x, -20.0, 10.0 + 8.0 * dice(i, 67u64), 20.0 + len)
+    }
+    mark(p, mut st, mut v, 94.0, 146.0, 92.0)
+    drop(mut st, 94.0, 146.0, 14.7, 0.0, HOT)
+    p.card_word.draw(mut st, bloodshot.DisplaySpot { x: 164.0, y: 146.0 + p.card_word.cap_pt * 0.5, align: 0.0, ink: RED })
+}
+
+priv fn wide_lines(p: Poster, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+    line(p, mut st, mut v, "a", "|records| API traffic.", 53.0, 226.0, 17.0)
+    line(p, mut st, mut v, "b", "|replays| it on the next build.", 53.0, 254.0, 17.0)
+    line(p, mut st, mut v, "c", "|shrinks| 500 requests to the 3 that break it.", 53.0, 282.0, 17.0)
+}
+
+impl bloodshot.Painter for Poster {
+    fn draw(p: Poster, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let _ = sample
+        let root = v.style(ui.Style { bg: .Some(GROUND) })
+        v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.bleed_begin(v)
+            let card = stage.canvas.w > stage.canvas.h
+            if card { wide(p, mut stage, mut v) } else { tall(p, mut stage, mut v) }
+            stage.bleed_end(v)
+            let halo = bloodshot.HalationPass {
+                tight_radius_px: 10.0, tight_intensity: 0.34, wide_radius_px: 120.0, wide_intensity: 0.26
+                threshold: 0.10, knee: 0.08
+            }
+            halo.adjust(mut stage, v, GROUND)
+            // The lines stay crisp, above the glow.
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+            if card { wide_lines(p, mut stage, mut v) } else { tall_lines(p, mut stage, mut v) }
+            stage.layer_end(v)
+        }
+    }
+}
+
+pub fn scene(card: bool) -> bloodshot.Scene<Poster> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let poster = new_poster()?
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Poster")
+    seq.seek(bloodshot.ms(500))
+    let hd = bloodshot.CanvasSpec.hd1080p60()
+    bloodshot.Scene<Poster> {
+        title: "Hemostat poster", duration_ns: bloodshot.ms(500), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec {
+            deep: true
+            width_px: bloodshot.EvenPx(1280u32)
+            height_px: bloodshot.EvenPx(if card { 640u32 } else { 1920u32 })
+            ..hd
+        }
+        rig: poster
+        audio: []
+        fonts: [
+            bloodshot.FontSpec { slot: TITLE, spec: "assets/fonts/anton.ttf" }
+            bloodshot.FontSpec { slot: MONO, spec: "assets/fonts/jetbrains-mono-800.ttf" }
+        ]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let card = params.boolean(bloodshot.BoolParam { name: "card", initial: false, help: "wide card in place of the tall print" })?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        bloodshot.run_scene_cli(scene(card)?, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("Hemostat poster: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { run(std.os.args()) }
+}
