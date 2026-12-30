@@ -40,6 +40,48 @@ test "redacted cookies, tokens and fields are filled from the live answers" {
     assert std.text.from_utf8_lossy(out.req_body) == r#"{"csrf_secret":"s1"}"#
 }
 
+priv fn with_cookies(sent: str, set: str) -> HttpEvent {
+    let e = call("GET", "/", "", "")
+    if !sent.is_empty() { e.req_headers = [Header { name: "Cookie", value: sent.clone() }] }
+    if !set.is_empty() { e.res_headers = [Header { name: "Set-Cookie", value: "$set; Path=/" }] }
+    e
+}
+
+priv fn cookie_sent(r: Rebinder, recorded: str) -> str { r.request(with_cookies(recorded, "")).req_headers[0].value.clone() }
+
+test "each user of an unredacted recording keeps their own cookie" {
+    let r = Rebinder.new()
+    r.learn(with_cookies("", "sid=rec-alice"), with_cookies("", "sid=live-alice"))
+    r.learn(with_cookies("", "sid=rec-bob"), with_cookies("", "sid=live-bob"))
+    assert cookie_sent(r, "sid=rec-alice; theme=dark") == "sid=live-alice; theme=dark"
+    assert cookie_sent(r, "sid=rec-bob") == "sid=live-bob"
+    // Whoever signed in before the recording began, or whose sign-in was left out by `shrink`.
+    assert cookie_sent(r, "sid=rec-carol") == "sid=rec-carol"
+}
+
+test "a renewed cookie stays with its user" {
+    let r = Rebinder.new()
+    r.learn(with_cookies("", "sid=rec-1"), with_cookies("", "sid=live-1"))
+    r.learn(with_cookies("sid=rec-1", "sid=rec-2"), with_cookies("sid=live-1", "sid=live-2"))
+    assert cookie_sent(r, "sid=rec-2") == "sid=live-2"
+    // Renewed in the recording only.
+    r.learn(with_cookies("sid=rec-2", "sid=rec-3"), with_cookies("sid=live-2", ""))
+    assert cookie_sent(r, "sid=rec-3") == "sid=live-2"
+    // Renewed by the live server only.
+    r.learn(with_cookies("sid=rec-3", ""), with_cookies("sid=live-2", "sid=live-4"))
+    assert cookie_sent(r, "sid=rec-3") == "sid=live-4"
+}
+
+test "the last of several cookies with one name counts, as in a browser" {
+    let r = Rebinder.new()
+    let recorded = with_cookies("sid=rec-1", "sid=rec-1")
+    recorded.res_headers.push(Header { name: "Set-Cookie", value: "sid=rec-2; Path=/" })
+    let live = with_cookies("sid=live-1", "sid=live-1")
+    live.res_headers.push(Header { name: "Set-Cookie", value: "sid=live-2; Path=/" })
+    r.learn(recorded, live)
+    assert cookie_sent(r, "sid=rec-2") == "sid=live-2"
+}
+
 test "ids inside encoded JSON and in forms are replaced too" {
     let r = Rebinder.new()
     r.learn(call("POST", "/s", "", r#"{"id":"rec-0001","csrf_secret":"[REDACTED]"}"#), call("POST", "/s", "", r#"{"id":"live 900","csrf_secret":"s&1"}"#))
