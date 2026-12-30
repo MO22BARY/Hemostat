@@ -2,14 +2,21 @@
 
 Everything here is prepared. The steps below publish it, so a person takes them.
 
-1. Push to `main` and wait for the `ci` workflow. The workflow also has to pass on the pull request first.
-2. Run the `release` workflow by hand once. It builds without publishing, and is the first time the macOS and Windows builds link and run.
-3. Tag: `git tag v0.1.0 && git push origin v0.1.0`. The workflow publishes the archives with `SHA256SUMS.txt`. The GitHub Action downloads its binary from that release, so it works only after this step.
-4. Open a pull request on [awesome-blood](https://github.com/hashgraph-online/awesome-blood) that adds this line to *Command-Line Tools*, in alphabetical order:
+Done on 30 December 2026: `ci` passed on GitHub, and `release` built the command and the viewer for Linux x86-64, macOS arm64 and Windows x86-64 without publishing. The recorder, replay and shrink ran on all three. The viewer was built on all three and opened on none of them there.
 
-   ```markdown
-   - [Hemostat](https://github.com/MO22BARY/hemostat) - HTTP and PostgreSQL record and replay proxy that reports differences between builds and reduces failing recordings to a minimal sequence of requests.
+1. Make the repository public, and dress its page. The social preview is uploaded by hand: Settings, Social preview, [`assets/social.png`](../assets/social.png).
+
+   ```sh
+   gh repo edit --description "Record API traffic, replay it on the next build, shrink a failure to the requests that cause it" \
+     --add-topic record-replay --add-topic http-proxy --add-topic regression-testing --add-topic delta-debugging --add-topic mcp --add-topic blood
    ```
 
-5. Submit the same description to madewithblood.com.
-6. Publish [the article](redactor-proof.md) and [the video](../assets/demo.mp4). `demo/video.py` makes the video again from a real run.
+2. Tag: `git tag v0.1.0 && git push origin v0.1.0`. The workflow publishes the archives with `SHA256SUMS.txt`. The GitHub Action downloads its binary from that release, so it works only after this step. The tag runs every check of `ci` again and publishes only if they pass.
+3. Open a pull request on [awesome-blood](https://github.com/hashgraph-online/awesome-blood) that adds this line to *Command-Line Tools*, in alphabetical order:
+
+   ```markdown
+   - [Hemostat](https://github.com/MO22BARY/hemostat) - Record and replay proxy for HTTP, PostgreSQL and Redis that reports differences between builds and reduces failing recordings to a minimal sequence of requests.
+   ```
+
+4. Submit the same description to madewithblood.com.
+5. Publish [the article](redactor-proof.md) and [the video](../assets/demo.mp4). `demo/video.py` makes the video again from a real run.
