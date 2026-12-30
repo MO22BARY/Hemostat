@@ -52,6 +52,40 @@ test "form pairs decode their keys" {
     assert redact_target("/cb?code=1&access_token=zz", []) == "/cb?code=1&access_token=[REDACTED]"
 }
 
+test "secrets behind percent-encoding are found, and the rest of the value survives" {
+    // tRPC, GraphQL over GET and many search pages put JSON in the query.
+    let ask = "/x?input=%7B%22pin%22%3A%221234%22%2C%22page%22%3A2%7D&v=1"
+    assert redact_target(ask, []) == "/x?input=%7B%22pin%22%3A%22[REDACTED]%22%2C%22page%22%3A2%7D&v=1"
+    for hidden in ["%22otp%22%3A%22Zw9Kp4%22", "%22ref%22%3A%22sk-Zw9Kp4%22", "%22ref%22%3A%22eyJZw9Kp4.a.b%22", "to+Bearer+Zw9Kp4", "%2522pin%2522%253A%2522Zw9Kp4%2522"] {
+        assert !redact_target("/x?input=$hidden&v=1", []).contains("Zw9Kp4")
+        assert !auto("input=$hidden").contains("Zw9Kp4")
+        assert !std.text.from_utf8_lossy(redact_body(std.bytes.of_str("input=$hidden"), "application/x-www-form-urlencoded", [])).contains("Zw9Kp4")
+    }
+    assert redact_target("/dl?sk-Zw9Kp4", []) == "/dl?[REDACTED]"
+    assert !redact_target("/x?q=%22pin%22%3A%22Zw9Kp4%zz", []).contains("Zw9Kp4")
+}
+
+test "a query without secrets keeps its spelling" {
+    for plain in ["/x?q=a+b&u=%2fcb%3Fx%3d1&e&=&f=%7B%22page%22%3A2%7D", "/x?", "/x?a=1&"] { assert redact_target(plain, []) == plain }
+}
+
+test "JSON sent as a form is read as JSON" {
+    let kind = "application/x-www-form-urlencoded"
+    assert std.text.from_utf8_lossy(redact_body(std.bytes.of_str(r#"{"password":"hunter2","a":1}"#), kind, [])) == r#"{"password":"[REDACTED]","a":1}"#
+    assert std.text.from_utf8_lossy(redact_body(std.bytes.of_str("password=hunter2&a=1"), kind, [])) == "password=[REDACTED]&a=1"
+}
+
+test "a kept name is let through, and only that name" {
+    let keep: Vec<str> = ["!sessionId"]
+    let doc = r#"{"sessionId":"a1","user_session_id":"b2","token":"c3"}"#
+    assert std.text.from_utf8_lossy(redact(std.bytes.of_str(doc), .Auto, keep)) == r#"{"sessionId":"a1","user_session_id":"[REDACTED]","token":"[REDACTED]"}"#
+    assert redact_target("/x?input=%7B%22sessionId%22%3A%22a1%22%7D", keep) == "/x?input=%7B%22sessionId%22%3A%22a1%22%7D"
+    assert redact_target("/x?session_id=a1", keep) == "/x?session_id=a1"
+    // The name is vouched for, not everything ever put under it.
+    assert !redact_target("/x?sessionId=sk-Zw9Kp4", keep).contains("Zw9Kp4")
+    assert redact_header(Header { name: "Authorization", value: "abc" }, ["!authorization"]).value == MASK
+}
+
 priv fn masked(name: str, value: str) -> str {
     redact_header(Header { name: name.clone(), value: value.clone() }, ["x-tenant"]).value
 }

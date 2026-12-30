@@ -16,9 +16,9 @@
 
 <br>
 
-<a href="assets/film.mp4"><img src="assets/film.gif" alt="A glowing red 500 bleeds. A drop falls, two jaws shut on it, and the mark becomes the word hemostat." width="900"></a>
+<a href="https://github.com/MO22BARY/hemostat/raw/main/assets/film.mp4"><img src="assets/film.gif" alt="A glowing red 500 bleeds. A drop falls, two jaws shut on it, and the mark becomes the word hemostat." width="900"></a>
 
-[Watch the film](assets/film.mp4) (45 seconds, with sound)
+[Download the film](https://github.com/MO22BARY/hemostat/raw/main/assets/film.mp4) (45 seconds, with sound)
 
 </div>
 
@@ -151,10 +151,10 @@ Other clients take the same command in their [MCP settings](docs/guide.md#for-ai
 
 | | Served per second | p50 | p99 | Peak memory | Exchanges kept | Bytes per exchange |
 | --- | --- | --- | --- | --- | --- | --- |
-| No recorder | 9,994 | 0.26 ms | 0.81 ms | | | |
-| **Hemostat** | 9,994 | 0.51 ms | 2.06 ms | 28 MB | 100% | 515 |
-| GoReplay 1.3.3 | 9,996 | 0.29 ms | 1.11 ms | 31 MB | 99.88% | 1,432 |
-| mitmproxy 12.3.2 | 713 | overloaded | overloaded | 88 MB | 100% of those served | 2,927 |
+| No recorder | 9,994 | 0.25 ms | 0.62 ms | | | |
+| **Hemostat** | 9,996 | 0.50 ms | 1.36 ms | 28 MB | 100% | 515 |
+| GoReplay 1.3.3 | 9,996 | 0.27 ms | 0.72 ms | 31 MB | 99.90% | 1,432 |
+| mitmproxy 12.3.2 | 652 | overloaded | overloaded | 88 MB | 100% of those served | 2,929 |
 
 GoReplay copies packets instead of standing in the path, so it adds less latency. The tools do different jobs, and the [full results](docs/benchmarks.md) say where each one is better.
 
@@ -174,7 +174,7 @@ blood check --all-errors && blood test && blood lint
 demo/run.sh ./hemostat   # every command against a real server
 ```
 
-[`AGENTS.md`](AGENTS.md) describes the packages, the checks and the rules that are easy to break.
+[`CONTRIBUTING.md`](CONTRIBUTING.md) says how to report a bug or send a change, and [`AGENTS.md`](AGENTS.md) describes the packages and the rules that are easy to break. If a secret gets past the redactor, please [report it privately](SECURITY.md).
 
 The film and the [poster](assets/poster.png) are Blood programs too, made with [Bloodshot](https://github.com/anomalyco/bloodshot). [`assets/film/build.sh`](assets/film/build.sh) renders them again.
 

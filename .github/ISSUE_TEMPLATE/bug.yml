@@ -1,0 +1,28 @@
+name: Bug
+description: Something went wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If a secret reached a trace file, please [report it privately](https://github.com/MO22BARY/hemostat/security/advisories/new) and not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The command, what it printed, and what you expected. Leave out real tokens and customer data.
+      render: console
+    validations:
+      required: true
+  - type: textarea
+    id: server
+    attributes:
+      label: The server behind it
+      description: Language, framework and database, if they matter.
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      placeholder: hemostat 0.1.0, Ubuntu 24.04
+    validations:
+      required: true

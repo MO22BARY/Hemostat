@@ -154,7 +154,7 @@ priv fn command_done(mut t: RedisTap, now_us: u64, mut log: Recorder) {
         return
     }
     // What a client library sends to set up a connection is not work the request asked for.
-    let is_setup = verb == "HELLO" || verb == "AUTH" || verb == "CLIENT" || verb == "SELECT" || verb == "PING"
+    let is_setup = verb == "HELLO" || verb == "AUTH" || verb == "CLIENT" || verb == "SELECT" || verb == "PING" || verb == "INFO"
     t.owed.push(OwedReply { shape: if is_setup { "" } else { shape }, parent: if is_setup { .None } else { log.owner("") }, start_us: now_us })
 }
 

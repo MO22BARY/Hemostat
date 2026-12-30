@@ -44,7 +44,7 @@ It explores every reachable state once and checks two things in each:
 1. The output so far contains no three consecutive bytes of the secret. This holds *during* the stream, not only at the end, because a crash can leave a half-written file.
 2. A finished document equals its expected output exactly. A redactor that deletes everything would satisfy the first rule.
 
-Twelve documents cover the shapes secrets come in: JSON strings, numbers and nested objects, JSON inside a JSON string, tokens known by their prefix, `Bearer`, plain headers, passwords in URLs, XML, multipart and percent-encoded forms. The search is exhaustive over the cuts of these twelve. It runs with the ordinary tests, and CI fails without it.
+Fourteen documents cover the shapes secrets come in: JSON strings, numbers and nested objects, JSON inside a JSON string, tokens known by their prefix, `Bearer`, plain headers, passwords in URLs, XML, multipart and percent-encoded forms. The search is exhaustive over the cuts of these fourteen. It runs with the ordinary tests, and CI fails without it.
 
 ## Does the proof prove anything?
 
@@ -71,6 +71,7 @@ The test passes only if the checker finds a leak or a wrong output for every one
 ## What it does not prove
 
 - **It covers cuts, not every document.** Two property tests go further with random input: random mixtures of quotes, brackets and key names must come out the same however they are cut, and random secrets in nine known shapes must never appear. That is evidence, not proof.
+- **It covers the shapes we thought of.** The proof passed while Hemostat wrote secrets to disk. The tRPC client sends its input as percent-encoded JSON in the URL, and there `pin` arrives as `%22pin`, which no rule knew. We found it by recording a real service and not by proving. Query and form values are now decoded first, and two more documents are in the model.
 - **It cannot know that a value is secret.** `{"ref":"hunter2"}` passes through. `--redact-keys ref` tells it.
 - **It does not decode `\u` escapes in key names.** `"pass\u0077ord"` is not recognised.
 - **It says nothing about the code around it.** For that, the types help: the storage package accepts only `HttpEvent`, raw traffic is a `RawEvent`, and one function turns one into the other. A body that cannot be decompressed cannot be inspected, so it is not stored.
@@ -79,6 +80,6 @@ We also check the finished files. After a recording was killed in mid-traffic wi
 
 ## What it costs
 
-Reading byte by byte is the most expensive thing the recorder does. At first it ran on the thread that forwards traffic, and that thread could carry about 9,100 requests per second. Now a second thread redacts, compresses and stores, and the first only forwards. At 10,000 requests per second, Hemostat adds 0.2 ms to the median request and peaks at 28 MB of memory. The queue between the threads is bounded, so a slow disk slows the traffic and does not fill the memory.
+Reading byte by byte is the most expensive thing the recorder does. At first it ran on the thread that forwards traffic, and that thread could carry about 9,100 requests per second. Now a second thread redacts, compresses and stores, and the first only forwards. At 10,000 requests per second, Hemostat adds 0.25 ms to the median request and peaks at 28 MB of memory. The queue between the threads is bounded, so a slow disk slows the traffic and does not fill the memory.
 
 The model is in [`core/redactor_model_tests.blood`](../core/redactor_model_tests.blood) and the redactor in [`core/redactor.blood`](../core/redactor.blood). `blood test` runs both.

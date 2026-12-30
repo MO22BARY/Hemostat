@@ -84,14 +84,75 @@ pub fn Rebinder.request(r: Rebinder, recorded: HttpEvent) -> HttpEvent {
         else if h.value.contains(MASK) && r.bearer is .Some(token) && name == "authorization" { h.value = h.value.replace(MASK, token) }
         e.req_headers[i] = move h
     }
-    let body = (try std.json.Value.parse_bytes(e.req_body)).ok()
-    if body is .Some(v) {
+    if is_form(e) {
+        let sent = std.text.from_utf8_lossy(e.req_body)
+        let out = rewrite_pairs(r, sent)
+        if out != sent { e.req_body = std.bytes.of_str(out) }
+    } else if (try std.json.Value.parse_bytes(e.req_body)).ok() is .Some(v) {
         let changed = false
         let out = ""
         rewrite_json(r, v, "", mut out, mut changed)
         if changed { e.req_body = std.bytes.of_str(out) }
     }
     e
+}
+
+priv fn is_form(e: HttpEvent) -> bool {
+    let kind = std.text.ascii_lower_str(header(e.req_headers, "content-type") ?? "")
+    kind.contains("x-www-form-urlencoded") && !(e.req_body.len() > 0 && (e.req_body[0] == '{' || e.req_body[0] == '['))
+}
+
+/// Names of the fields and headers `e` still holds only as `[REDACTED]`. The server gets the mask
+/// where it expects a value, so these explain most of what then goes wrong.
+pub fn still_masked(e: HttpEvent) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in e.req_headers {
+        let name = std.text.ascii_lower_str(h.name)
+        // One live cookie is taken for the one that matters.
+        let hidden = if name == "cookie" { h.value.split(";").len() == h.value.split(MASK).len() - 1 } else { h.value.contains(MASK) }
+        if hidden { out.push(name) }
+    }
+    let at = e.path.find("?") ?? e.path.len()
+    if at < e.path.len() { masked_pairs(e.path[at + 1..].clone(), mut out) }
+    if is_form(e) { masked_pairs(std.text.from_utf8_lossy(e.req_body), mut out) }
+    else if (try std.json.Value.parse_bytes(e.req_body)).ok() is .Some(v) { masked_fields(v, "", mut out) }
+    out
+}
+
+priv fn masked_pairs(pairs: str, mut out: Vec<str>) {
+    if !pairs.contains(MASK) { return }
+    for pair in pairs.split("&") {
+        let at = pair.find("=") ?? pair.len()
+        if at == pair.len() || !pair.contains(MASK) { continue }
+        let name = decoded(pair[0..at].clone())
+        if as_document(decoded(pair[at + 1..].clone())) is .Some(v) { masked_fields(v, name, mut out) } else { out.push(name) }
+    }
+}
+
+priv fn masked_fields(v: std.json.Value, key: str, mut out: Vec<str>) {
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() { masked_fields(values.get(i), keys.get(i), mut out) }
+        .List { items } => for i in 0..items.len() { masked_fields(items.get(i), key, mut out) }
+        .Str(s) => if s.contains(MASK) { out.push(key.clone()) }
+        _ => {}
+    }
+}
+
+/// `s` without its percent-encoding, or as it is when that is broken.
+priv fn decoded(s: str) -> str {
+    if (try std.enc.percent_decode_form_bytes(std.bytes.of_str(s))).ok() is .Some(b) { std.text.from_utf8_lossy(b) } else { s.clone() }
+}
+
+priv fn encoded(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// `s` as a JSON object or list. Anything else in a query is text.
+priv fn as_document(s: str) -> Option<std.json.Value> {
+    if !(s.starts_with("{") || s.starts_with("[")) { return .None }
+    (try std.json.Value.parse(s)).ok()
 }
 
 priv fn fill_cookies(r: Rebinder, value: str) -> str {
@@ -107,6 +168,48 @@ priv fn fill_cookies(r: Rebinder, value: str) -> str {
 
 /// Replaces whole path segments and query values, never parts of them.
 priv fn rewrite_target(r: Rebinder, target: str) -> str {
+    let at = target.find("?") ?? target.len()
+    let out = rewrite_parts(r, target[0..at])
+    if at < target.len() {
+        out.push("?")
+        out.push(rewrite_pairs(r, target[at + 1..]))
+    }
+    out
+}
+
+/// A query string or form with every known value replaced, inside encoded JSON as well.
+priv fn rewrite_pairs(r: Rebinder, pairs: str) -> str {
+    let out = ""
+    let first = true
+    for pair in pairs.split("&") {
+        if !first { out.push("&") }
+        first = false
+        let at = pair.find("=") ?? pair.len()
+        if at == pair.len() {
+            out.push(rewrite_parts(r, pair))
+            continue
+        }
+        let name = pair[0..at].clone()
+        let value = pair[at + 1..].clone()
+        out.push(name)
+        out.push("=")
+        let plain = decoded(value)
+        let live = if plain == MASK { r.secrets.lookup(decoded(name)) } else { r.values.lookup(plain) }
+        if live is .Some(v) {
+            out.push(encoded(v))
+        } else if as_document(plain) is .Some(doc) {
+            let changed = false
+            let text = ""
+            rewrite_json(r, doc, "", mut text, mut changed)
+            out.push(if changed { encoded(text) } else { value.clone() })
+        } else {
+            out.push(rewrite_parts(r, value))
+        }
+    }
+    out
+}
+
+priv fn rewrite_parts(r: Rebinder, target: str) -> str {
     let out = ""
     let from: u64 = 0
     for i in 0..target.len() + 1 {

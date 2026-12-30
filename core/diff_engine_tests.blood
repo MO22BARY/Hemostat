@@ -36,6 +36,11 @@ test "json cells" {
     assert f[3].kind == .JsonType && f[3].path == "$.n"
 }
 
+test "a masked value equals whatever the other side holds masked" {
+    assert found(answer(200, r#"{"k":"[REDACTED]"}"#), answer(200, r#"{"k":"[REDACTED]]"}"#), []) == ""
+    assert found(answer(200, r#"{"k":"[REDACTED]"}"#), answer(200, r#"{"k":"plain"}"#), []) != ""
+}
+
 test "one inserted element is one finding" {
     let f = diff_http(answer(200, "[1,2,3,4]"), answer(200, "[9,1,2,3,4]"), DiffOptions {})
     assert f.len() == 1 && f[0].kind == .JsonAdded && f[0].path == "$[0]"
@@ -77,15 +82,27 @@ priv fn queries(q: str, n: u64) -> Vec<SqlEvent> { [SqlEvent { seq: i, query: q.
 
 test "a query that starts repeating is an N+1; one new query is not" {
     let r = answer(200, "")
-    let f = diff_sql(r, queries("SELECT a", 1), queries("SELECT a", 25), DiffOptions {})
+    let f = diff_sql(r, queries("SELECT a", 1), queries("SELECT a", 25), Map.new(), DiffOptions {})
     assert f.len() == 1 && f[0].kind == .NPlusOne && f[0].before == "1" && f[0].after == "25"
-    assert diff_sql(r, queries("SELECT a", 1), queries("SELECT b", 1), DiffOptions {}).is_empty()
-    assert diff_sql(r, queries("SELECT a", 25), queries("SELECT a", 25), DiffOptions {}).is_empty()
-    assert diff_sql(r, queries("SELECT a", 25), queries("SELECT a", 1), DiffOptions {}).is_empty()
+    assert diff_sql(r, queries("SELECT a", 1), queries("SELECT b", 1), Map.new(), DiffOptions {}).is_empty()
+    assert diff_sql(r, queries("SELECT a", 25), queries("SELECT a", 25), Map.new(), DiffOptions {}).is_empty()
+    assert diff_sql(r, queries("SELECT a", 25), queries("SELECT a", 1), Map.new(), DiffOptions {}).is_empty()
 }
 
 priv fn timed(us: u64, n: u64) -> Vec<HttpEvent> {
     [HttpEvent { seq: i, method: "GET", path: "/a/$i", duration_us: us + i } for i in 0..n]
+}
+
+test "statements credited to an overlapping request are not taken for a new loop" {
+    let http: Vec<HttpEvent> = []
+    for (seq, start) in [(1u64, 0u64), (2, 50), (3, 1000)] { http.push(HttpEvent { seq, method: "GET", path: "/posts", start_us: start, duration_us: 100 }) }
+    let sql = [SqlEvent { seq: 1, parent: .Some(1), query: "SELECT a" } for _ in 0..3]
+    let usual = usual_counts(Trace { session: Session {}, http: http.clone(), sql: move sql })
+    assert usual.lookup(3) is .None
+    let known = usual.lookup(2) ?? Map.new()
+    assert diff_sql(http[1], [], queries("SELECT a", 3), known, DiffOptions {}).is_empty()
+    assert diff_sql(http[1], [], queries("SELECT a", 5), known, DiffOptions {}).len() == 1
+    assert diff_sql(http[1], [], queries("BEGIN", 9), Map.new(), DiffOptions {}).is_empty()
 }
 
 test "latency needs a real ratio, a real gap and enough samples" {
@@ -93,6 +110,8 @@ test "latency needs a real ratio, a real gap and enough samples" {
     assert diff_latency(timed(10_000, 20), timed(12_000, 20), DiffOptions {}).is_empty()
     assert diff_latency(timed(100, 20), timed(4_000, 20), DiffOptions {}).is_empty()
     assert diff_latency(timed(10_000, 3), timed(20_000, 3), DiffOptions {}).is_empty()
+    // The slowest of ten is not a p95.
+    assert diff_latency(timed(10_000, 10), timed(20_000, 10), DiffOptions {}).len() == 1
     let q = quantiles([5, 1, 4, 2, 3])
     assert q.p50 == 3 && q.p95 == 5
 }

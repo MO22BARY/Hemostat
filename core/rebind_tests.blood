@@ -39,3 +39,21 @@ test "redacted cookies, tokens and fields are filled from the live answers" {
     assert out.req_headers[1].value == "sid=live-sid; theme=dark"
     assert std.text.from_utf8_lossy(out.req_body) == r#"{"csrf_secret":"s1"}"#
 }
+
+test "ids inside encoded JSON and in forms are replaced too" {
+    let r = Rebinder.new()
+    r.learn(call("POST", "/s", "", r#"{"id":"rec-0001","csrf_secret":"[REDACTED]"}"#), call("POST", "/s", "", r#"{"id":"live 900","csrf_secret":"s&1"}"#))
+    let get = r.request(call("GET", "/get?batch=1&input=%7B%22sessionId%22%3A%22rec-0001%22%2C%22n%22%3A1%7D&empty=&flag", "", ""))
+    assert get.path == "/get?batch=1&input=%7B%22sessionId%22%3A%22live%20900%22%2C%22n%22%3A1%7D&empty=&flag"
+    assert r.request(call("GET", "/get?&input=%7b%22a%22%3A1%7d", "", "")).path == "/get?&input=%7b%22a%22%3A1%7d"
+    let post = call("POST", "/save", "of=rec-0001&csrf_secret=[REDACTED]&n=1", "")
+    post.req_headers = [Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }]
+    assert std.text.from_utf8_lossy(r.request(post).req_body) == "of=live%20900&csrf_secret=s%261&n=1"
+}
+
+test "what stays masked is named" {
+    let e = call("POST", "/x?input=%7B%22sessionId%22%3A%22[REDACTED]%22%7D&api_key=[REDACTED]&a=1", r#"{"pin":"[REDACTED]","b":[{"otp":"[REDACTED]"}]}"#, "")
+    e.req_headers = [Header { name: "Authorization", value: "Bearer [REDACTED]" }, Header { name: "Cookie", value: "a=live; b=[REDACTED]" }]
+    assert still_masked(e) == ["authorization", "sessionId", "api_key", "pin", "otp"]
+    assert still_masked(call("GET", "/x?a=1", "", "")).is_empty()
+}

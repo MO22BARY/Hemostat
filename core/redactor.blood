@@ -8,7 +8,8 @@
 /// input, and an over-long URL authority is dropped whole.
 ///
 /// Not covered: key names hidden behind JSON `\u` escapes, and secrets in fields whose name says
-/// nothing and whose value has no known prefix. Pass such names with `--redact-keys`.
+/// nothing and whose value has no known prefix. Pass such names with `--redact-keys`. The reverse, a
+/// name that looks like a secret and is none, is what `--keep-keys` is for.
 namespace hemostat.core
 
 pub const MASK: str = "[REDACTED]"
@@ -109,18 +110,24 @@ pub struct Redactor {
     priv scheme: u8 = 0
     /// Extra key names, already normalised.
     priv extra: Vec<str> = []
+    /// Names that are no secret although the tables say so, already normalised.
+    priv keep: Vec<str> = []
 }
 
 pub fn Redactor.new(syntax: Redactor.Syntax) -> Redactor { Redactor.with_keys(syntax, []) }
 
-/// A redactor that also treats `keys` as sensitive names.
+/// A redactor that also treats `keys` as sensitive names. A name written `!like_this` is the
+/// opposite: a field of exactly that name is kept. What such a field holds is still masked when it
+/// has the shape of a known token.
 pub fn Redactor.with_keys(syntax: Redactor.Syntax, keys: Vec<str>) -> Redactor {
     let extra: Vec<str> = []
+    let keep: Vec<str> = []
     for k in keys {
         let n = normal_key(std.bytes.of_str(k))
-        if !n.is_empty() { extra.push(n) }
+        if n.is_empty() { continue }
+        if k.starts_with("!") { keep.push(n) } else { extra.push(n) }
     }
-    Redactor { syntax, phase: start_of(syntax), extra }
+    Redactor { syntax, phase: start_of(syntax), extra, keep }
 }
 
 /// Appends the safe part of `chunk` to `out`. Bytes that might begin a secret wait for the next call.
@@ -156,7 +163,7 @@ pub fn redact(bytes: [u8], syntax: Redactor.Syntax, keys: Vec<str>) -> Vec<u8> {
 /// Whether a field called `name` holds a secret.
 pub fn is_sensitive_key(name: str, keys: Vec<str>) -> bool {
     let r = Redactor.with_keys(.Auto, keys)
-    sensitive(normal_key(std.bytes.of_str(name)), r.extra)
+    r.names_secret(normal_key(std.bytes.of_str(name)))
 }
 
 /// A header with its secret masked. Cookies keep their names and `Authorization` its scheme, so a
@@ -187,15 +194,62 @@ pub fn redact_target(target: str, keys: Vec<str>) -> str {
     if at < target.len() {
         let query: view str = target[at + 1..target.len()]
         out.push("?")
-        out.push(lossy(redact(std.bytes.of_str(query), .Form, keys)))
+        out.push(lossy(redact_form(std.bytes.of_str(query), keys)))
     }
     out
+}
+
+/// A query string or a form. A value is decoded before it is read, because `%22pin%22%3A1234` is
+/// JSON to the server, and encoded again only if something in it had to go.
+fn redact_form(form: [u8], keys: Vec<str>) -> Vec<u8> {
+    let r = Redactor.with_keys(.Form, keys)
+    let out: Vec<u8> = Vec.with_capacity(form.len() + 16)
+    let from: u64 = 0
+    while from <= form.len() {
+        let end = std.bytes.find_byte(form, from, form.len(), '&')
+        let eq = std.bytes.find_byte(form, from, end, '=')
+        if eq == end {
+            redact_form_value(form[from..end], keys, mut out)
+        } else if eq - from > WINDOW_MAX || r.names_secret(normal_key(form[from..eq].to_vec())) {
+            r.feed(form[from..end], mut out)
+            r.finish(mut out)
+        } else {
+            out.append_copy(form[from..eq + 1].to_vec())
+            redact_form_value(form[eq + 1..end], keys, mut out)
+        }
+        if end < form.len() { out.push('&') }
+        from = end + 1
+    }
+    out
+}
+
+priv fn redact_form_value(value: [u8], keys: Vec<str>, mut out: Vec<u8>) {
+    let .Some(plain) = (try std.enc.percent_decode_form_bytes(value)).ok() else {
+        // Not valid encoding; the text rules know enough of it to mask what they must.
+        out.append_copy(redact(value, .Auto, keys))
+        return
+    }
+    let safe = redact(plain, .Auto, keys)
+    if safe == plain {
+        out.append_copy(value.to_vec())
+        return
+    }
+    let text = ""
+    std.url.encode_component_bytes(mut text, safe)
+    // The mask stays legible.
+    put(mut out, text.replace("%5BREDACTED%5D", MASK))
 }
 
 /// A body, read by the rules its content type calls for.
 pub fn redact_body(body: [u8], content_type: str, keys: Vec<str>) -> Vec<u8> {
     let form = std.text.ascii_lower_str(content_type).contains("x-www-form-urlencoded")
-    redact(body, if form { Redactor.Syntax.Form } else { Redactor.Syntax.Auto }, keys)
+    // `curl -d '{"password":".."}'` calls its JSON a form.
+    if form && !looks_like_json(body) { redact_form(body, keys) } else { redact(body, .Auto, keys) }
+}
+
+priv fn looks_like_json(body: [u8]) -> bool {
+    for b in body { if !is_space(b) { return b == '{' || b == '[' || b == '"' } }
+    false
 }
 
 priv fn mask_cookies(value: str) -> str {
@@ -284,6 +338,12 @@ priv fn hex(b: u8) -> Option<u8> {
     else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
     else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
     else { .None }
+}
+
+/// Whether `key`, already normalised, names a secret here.
+priv fn Redactor.names_secret(r: Redactor, key: str) -> bool {
+    for k in r.keep { if key == k { return false } }
+    sensitive(key, r.extra)
 }
 
 priv fn sensitive(key: str, extra: Vec<str>) -> bool {
@@ -399,7 +459,7 @@ priv fn take(mut r: Redactor, b: u8, mut out: Vec<u8>) -> bool {
             false
         }
         .Scheme { spaced } => {
-            if b == ' ' || b == '\t' {
+            if b == ' ' || b == '\t' || (b == '+' && !spaced) {
                 out.push(b)
                 r.phase = .Scheme { spaced: true }
                 return true
@@ -418,7 +478,7 @@ priv fn take(mut r: Redactor, b: u8, mut out: Vec<u8>) -> bool {
                 r.hold.push(b)
                 return true
             }
-            let secret = r.hold.len() > WINDOW_MAX || sensitive(normal_key(r.hold), r.extra)
+            let secret = r.hold.len() > WINDOW_MAX || r.names_secret(normal_key(r.hold))
             flush(mut r, mut out)
             out.push(b)
             if secret { put(mut out, MASK) }
@@ -429,11 +489,28 @@ priv fn take(mut r: Redactor, b: u8, mut out: Vec<u8>) -> bool {
     }
 }
 
+/// How much of a word that follows a `%` can be the escape: `%22`, `%2522`, `%252522`.
+const ESCAPES: [u64; 3] = [2, 4, 6]
+
+/// Whether the word began right after a `%` and its first `cut` bytes, with more behind them, can
+/// be the rest of an escape.
+priv fn after_escape(r: Redactor, cut: u64) -> bool {
+    if r.before != '%' || r.word_len != r.hold.len() || r.hold.len() <= cut { return false }
+    for i in 0..cut { if hex(r.hold[i]) is .None { return false } }
+    true
+}
+
+priv fn has_escaped_prefix(r: Redactor) -> bool {
+    if r.before != '%' { return false }
+    for cut in ESCAPES { if after_escape(r, cut) && is_token_prefix(r.hold.slice(cut, r.hold.len())) { return true } }
+    false
+}
+
 priv fn take_word(mut r: Redactor, b: u8, mut out: Vec<u8>) -> bool {
     if is_word(b) {
         r.hold.push(b)
         r.word_len += 1
-        if r.word_len == r.hold.len() && is_token_prefix(r.hold) {
+        if r.word_len == r.hold.len() && (is_token_prefix(r.hold) || has_escaped_prefix(r)) {
             r.hold.clear()
             put(mut out, MASK)
             r.phase = .Token
@@ -448,7 +525,16 @@ priv fn take_word(mut r: Redactor, b: u8, mut out: Vec<u8>) -> bool {
     }
     // Short words, most of a JSON body's numbers among them, need no normalising to be let through.
     let key = if r.hold.len() < KEY_MIN && r.extra.is_empty() { "" } else { normal_key(r.hold) }
-    let secret = !key.is_empty() && sensitive(key, r.extra)
+    let secret = !key.is_empty() && r.names_secret(key)
+    if !secret {
+        for cut in ESCAPES {
+            if !after_escape(r, cut) { break }
+            // `%22pin` is the word `pin` behind an encoded quote.
+            let rest = normal_key(r.hold.slice(cut, r.hold.len()))
+            if rest == "bearer" { key = rest }
+            else if !rest.is_empty() && r.names_secret(rest) { secret = true }
+        }
+    }
     flush(mut r, mut out)
     r.word_len = 0
     r.phase = if key == "bearer" { .Scheme { spaced: false } }

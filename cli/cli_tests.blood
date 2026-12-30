@@ -259,3 +259,19 @@ test "overlap and chaos do not mix, and a race gets several attempts" {
     assert (try pace(true, .Some(hemostat.core.ChaosPlan { seed: 1, reorder: 2 }))) is .Err(_)
     assert attempts(false, .None) == 1 && attempts(true, .None) == 10 && attempts(true, .Some(0)) == 1
 }
+
+test "a report says what was sent masked and which fields are only times" {
+    let t = hemostat.core.Trace { session: hemostat.core.Session { redacted_verified: true } }
+    let sent = request(1, "GET", "/cart?input=%7B%22sessionId%22%3A%22[REDACTED]%22%7D")
+    sent.status = 200
+    sent.res_body = std.bytes.of_str(r#"{"at":"2026-01-02T03:04:05.678Z","total":7}"#)
+    t.http.push(move sent)
+    provide { std.sys.Clock.Test } {
+        let r = send_trace<hemostat.store.Failure>(t, .None, { _ => reply(200, r#"{"at":"2026-02-02T03:04:05.678Z","total":8}"#) }, { _ => false })
+        let text = report_text(build_report(t, r, compare(t, r, hemostat.core.DiffOptions {}, false), "run", "a.trace", "http://x", .None))
+        assert text.contains("no answer held a new value: sessionId\n") && text.contains("--keep-keys")
+        assert text.contains("--ignore-fields at\n")
+        let clean = compare(t, r, hemostat.core.DiffOptions { ignore_fields: ["at", "total"] }, false)
+        assert !report_text(build_report(t, r, clean, "run", "a.trace", "http://x", .None)).contains("REDACTED")
+    }
+}

@@ -11,6 +11,10 @@ Done on 30 December 2026: `ci` passed on GitHub, and `release` built the command
      --add-topic record-replay --add-topic http-proxy --add-topic regression-testing --add-topic delta-debugging --add-topic mcp --add-topic blood
    ```
 
+   Then turn on Settings, Advanced Security, Private vulnerability reporting, which [`SECURITY.md`](../SECURITY.md) and the issue form link to. It exists only for public repositories.
+
+   GitHub plays a film only when it was uploaded as an attachment. Drag [`assets/film.mp4`](../assets/film.mp4) into the text box of a new issue, copy the `user-attachments` link it turns into, and put that on a line of its own at the top of the README in place of the clip and the download link.
+
 2. Tag: `git tag v0.1.0 && git push origin v0.1.0`. The workflow publishes the archives with `SHA256SUMS.txt`. The GitHub Action downloads its binary from that release, so it works only after this step. The tag runs every check of `ci` again and publishes only if they pass.
 3. Open a pull request on [awesome-blood](https://github.com/hashgraph-online/awesome-blood) that adds this line to *Command-Line Tools*, in alphabetical order:
 
