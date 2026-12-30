@@ -179,5 +179,3 @@ The film and the [poster](assets/poster.png) are Blood programs too, made with [
 ## License
 
 [MIT](LICENSE)
-
-<sub>Created in [T3 Code](https://t3.codes).</sub>
