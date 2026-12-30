@@ -3,7 +3,7 @@ namespace hemostat.cli
 
 /// How long a server gets to come back after `--reset-cmd`.
 const READY_NS: u64 = 15_000_000_000
-/// How long a replay waits for the server to connect to `--sqlite-listen`.
+/// How long a replay waits for the server to connect to `--sqlite-listen` or `--redis-listen`.
 const FEED_WAIT_NS: u64 = 500_000_000
 /// Events wait at most this long before they are on disk.
 const COMMIT_US: u64 = 200_000
@@ -67,10 +67,10 @@ priv fn open_client(s: Sender) -> hemostat.wire.Relay needs { std.sys.Net, std.s
     let relay = try { hemostat.wire.Relay.open(relay_config(.None, s.db), move log)? } catch {
         e => fail hemostat.store.Failure { message: "cannot listen for the database: $e" }
     }
-    if s.db.feed is .Some(_) {
+    if s.db.feed is .Some(_) || s.db.redis is .Some(_) {
         // The server is running already and has to notice this listener before the first request,
-        // or its first statements are missed. One that connects only when it has something to say
-        // is not waited for long.
+        // or its first statements are missed. The same goes for a Redis client that is trying to
+        // reconnect. One that connects only when it has something to say is not waited for long.
         let deadline = std.sys.Clock.now() + FEED_WAIT_NS
         while relay.live() == 0 && std.sys.Clock.now() < deadline { relay.turn(20_000_000) ?? () }
     }
@@ -132,8 +132,13 @@ pub fn run_live(s: Sender, t: hemostat.core.Trace, pace: Pace) -> Replayed needs
     let relay = open_client(s)?
     let r = try send_live(mut relay, s, t, pace, .None)
     relay.close()
-    r?
+    let out = r?
+    forget_given(mut out, s)
+    out
 }
+
+/// A header the user gave replaces the masked one, so nothing is missing.
+priv fn forget_given(mut r: Replayed, s: Sender) { r.masked.retain { name => hemostat.core.header(s.headers, name) is .None } }
 
 /// What a shrink looks for and how hard: the failing status, how often a sequence is sent before it
 /// counts as passing, and how often the result has to fail.
@@ -151,6 +156,7 @@ pub fn shrink_live(s: Sender, t: hemostat.core.Trace, pace: Pace, search: Search
             relay.hang_up()
             put_back(mut relay, s, reset)?
             let r = send_live(mut relay, s, part, pace, .Some(symptom.clone()))?
+            forget_given(mut r, s)
             tried += 1
             if tried >= search.attempts { return r }
             for e in r.live { if symptom.matches(e) { return r } }
@@ -215,7 +221,7 @@ pub fn record_live(a: RecordArgs, say: |str|) -> Recorded needs { std.sys.Net, s
     let target = parse_target(a.target)?
     let config = relay_config(.Some(hemostat.wire.Route { listen: parse_listen(a.listen)?, target: target.addr }), open_databases(a.db)?)
     let session = hemostat.core.Session {
-        id: fresh_id(), created_at: now_ms(), target_url: target.url.clone(), redacted_verified: !a.no_redact, redact_keys: a.redact_keys.clone(),
+        id: fresh_id(), created_at: now_ms(), target_url: target.url.clone(), redacted_verified: !a.no_redact, redact_keys: a.names(),
     }
     let log = hemostat.wire.Recorder.new(recorder_options(a))
     let relay = try { hemostat.wire.Relay.open(config, move log)? } catch { e => fail hemostat.store.Failure { message: "cannot listen: $e" } }
@@ -282,7 +288,7 @@ priv fn record_with(mut relay: hemostat.wire.Relay, a: RecordArgs, session: hemo
 }
 
 priv fn recorder_options(a: RecordArgs) -> hemostat.wire.RecorderOptions {
-    hemostat.wire.RecorderOptions { redact: !a.no_redact, redact_keys: a.redact_keys.clone(), max_body: a.max_body }
+    hemostat.wire.RecorderOptions { redact: !a.no_redact, redact_keys: a.names(), max_body: a.max_body }
 }
 
 /// Runs the relay until a signal comes or the writer thread gives up.

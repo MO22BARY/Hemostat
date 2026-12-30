@@ -19,7 +19,7 @@ priv fn sample() -> Viewer {
             finding(.JsonChanged, 10, "$.name", "\"a\"", "\"b\""), finding(.JsonRemoved, 10, "$.old", "{\"deep\":1}", ""),
             finding(.JsonAdded, 10, "$.new", "", "true"), finding(.JsonAdded, 10, "$.tags[2]", "", "\"z\""), finding(.Status, 20, "", "200", "503"),
         ],
-        summary: .Summary { findings: 5, requests_changed: 2, skipped: 0, dropped: 0, sql_before: 1, sql_after: 1, p50_before_us: 1, p50_after_us: 1, p95_before_us: 1, p95_after_us: 1 },
+        summary: .Summary { findings: 5, requests_changed: 2, skipped: 0, dropped: 0, sql_before: 1, sql_after: 1, p50_before_us: 1, p50_after_us: 1, p95_before_us: 1, p95_after_us: 1, masked: [] },
     }
     Viewer.new(move t, .Some(report), "sample.trace")
 }

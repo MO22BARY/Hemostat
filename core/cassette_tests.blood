@@ -33,7 +33,7 @@ test "a report without its summary is refused" {
     let r = Report {
         run: .Run { version: 1, run_id: "r", trace: "t", target: "u", requests: 2, chaos: .Some(ChaosPlan { seed: 9 }) },
         findings: [Finding { kind: .JsonAdded, seq: .Some(1), endpoint: "GET /", path: "$.a", after: "é" }],
-        summary: .Summary { findings: 1, requests_changed: 1, skipped: 0, dropped: 0, sql_before: 0, sql_after: 0, p50_before_us: 1, p50_after_us: 1, p95_before_us: 1, p95_after_us: 1 },
+        summary: .Summary { findings: 1, requests_changed: 1, skipped: 0, dropped: 0, sql_before: 0, sql_after: 0, p50_before_us: 1, p50_after_us: 1, p95_before_us: 1, p95_after_us: 1, masked: [] },
     }
     let text = r.encode()
     let back = Report.parse(text)?

@@ -38,7 +38,7 @@ pub fn report_text(r: hemostat.core.Report) -> str {
         if f.seq is .Some(seq) { out.push(if same.len() == 1 { "  (#$seq)" } else { "  (${same.len()} times, first #$seq)" }) }
         out.push("\n")
     }
-    if r.summary is .Summary { findings, requests_changed, skipped, dropped, sql_before, sql_after, p50_before_us, p50_after_us, p95_before_us, p95_after_us } {
+    if r.summary is .Summary { findings, requests_changed, skipped, dropped, sql_before, sql_after, p50_before_us, p50_after_us, p95_before_us, p95_after_us, masked } {
         out.push("\n")
         out.push(if findings == 0 && faults { "nothing broke" } else if findings == 0 { "no differences" } else { "${hemostat.core.count(findings, "difference")} in ${hemostat.core.count(requests_changed, "request")}" })
         if skipped > 0 { out.push(", ${hemostat.core.count(skipped, "request")} could not be sent again") }
@@ -46,8 +46,62 @@ pub fn report_text(r: hemostat.core.Report) -> str {
         out.push("\n")
         if sql_after > 0 { out.push("statements  $sql_before -> $sql_after\n") }
         out.push("latency     p50 ${ms(p50_before_us)} -> ${ms(p50_after_us)}   p95 ${ms(p95_before_us)} -> ${ms(p95_after_us)}\n")
+        if findings > 0 { out.push(advice(r.findings, masked)) }
     }
     out
+}
+
+/// What the person reading can do about findings that are no change in the server.
+priv fn advice(findings: Vec<hemostat.core.Finding>, masked: Vec<str>) -> str {
+    let out = ""
+    if !masked.is_empty() {
+        out.push("\nSent as [REDACTED], because no answer held a new value: ${listed(masked, ", ")}\n")
+        out.push("  Pass a credential with --header. If a field is no secret, record again with --keep-keys NAME.\n")
+    }
+    let moving: Vec<str> = []
+    for f in findings {
+        if !(f.kind is .JsonChanged) || !((is_moment(f.before) && is_moment(f.after)) || (is_uuid(f.before) && is_uuid(f.after))) { continue }
+        let name = last_field(f.path)
+        if !name.is_empty() && !moving.contains(name) { moving.push(name) }
+    }
+    if !moving.is_empty() { out.push("\nTimes and random ids differ on every run. To leave these out: --ignore-fields ${listed(moving, ",")}\n") }
+    out
+}
+
+pub fn listed(names: Vec<str>, between: str) -> str {
+    let out = ""
+    for n in names {
+        if !out.is_empty() { out.push(between) }
+        out.push(n)
+    }
+    out
+}
+
+/// `"2026-01-31T10:20:30..."`, as JSON text.
+priv fn is_moment(s: str) -> bool {
+    if s.len() < 21 || s.byte(0) != '"' { return false }
+    for i in 1..20 {
+        let c = s.byte(i)
+        let fits = if i == 5 || i == 8 { c == '-' } else if i == 11 { c == 'T' || c == ' ' } else if i == 14 || i == 17 { c == ':' } else { c >= '0' && c <= '9' }
+        if !fits { return false }
+    }
+    true
+}
+
+/// `"9b2f0c1e-...-4a7d"`, as JSON text.
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 38 { return false }
+    for i in 1..37 {
+        if (i == 9 || i == 14 || i == 19 || i == 24) != (s.byte(i) == '-') { return false }
+        if s.byte(i) != '-' && !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// The field a path ends in, or nothing when it ends in an element or an odd name.
+priv fn last_field(path: str) -> str {
+    let at = path.rfind(".") ?? 0
+    if at == 0 || path.ends_with("]") { "" } else { path[at + 1..].clone() }
 }
 
 /// `$.items[3].name` as `$.items[*].name`, so a change to every element is one kind of change.

@@ -33,6 +33,8 @@ pub struct RecordArgs {
     out: str,
     @cli.Command(value_name: "NAMES", delimiter: ",", help: "Extra field and header names to mask")
     redact_keys: Vec<str>,
+    @cli.Command(value_name: "NAMES", delimiter: ",", help: "Fields that are no secret although their name looks like one, such as `sessionId`")
+    keep_keys: Vec<str>,
     @cli.Command(help: "Store secrets as they are; the trace is marked as unredacted")
     no_redact: bool,
     @cli.Command(value_name: "BYTES", default: "8388608", help: "Longest body to keep per message")
@@ -153,6 +155,13 @@ pub struct UiArgs {
     trace: str,
     @cli.Command(positional: true, value_name: "REPORT", help: "A report from `hemostat replay --out`")
     report: Option<str>,
+}
+
+/// The names given to `--redact-keys` and `--keep-keys`, as the redactor takes them.
+pub fn RecordArgs.names(a: RecordArgs) -> Vec<str> {
+    let out = a.redact_keys.clone()
+    for k in a.keep_keys { out.push("!$k") }
+    out
 }
 
 /// The faults asked for, or `None` when no option asked for any.

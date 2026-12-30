@@ -44,6 +44,8 @@ pub struct DiffOptions {
     pub latency_floor_us: u64 = 5000
     /// Endpoints seen fewer times than this get no latency verdict.
     pub min_samples: u64 = 5
+    /// The same for p95, which below 20 is only the slowest one.
+    pub min_samples_p95: u64 = 20
     /// How many extra runs of one query inside one request count as an N+1.
     pub n_plus_one_min: u64 = 2
     /// Findings kept per body; the rest are counted in one last finding.
@@ -176,7 +178,10 @@ priv fn same_scalar(a: std.json.Value, b: std.json.Value) -> bool {
         if x.len() > 15 || y.len() > 15 { return false }
         return a.as_f64() == b.as_f64()
     }
-    if a.is_str() { return a.as_str_view() == b.as_str_view() }
+    if a is .Str(x) && b is .Str(y) {
+        // What is masked cannot be compared.
+        return x == y || (x == MASK && y.contains(MASK)) || (y == MASK && x.contains(MASK))
+    }
     a.encode() == b.encode()
 }
 
@@ -205,22 +210,55 @@ priv fn clip(s: str) -> str {
 }
 
 /// Queries `now` repeats within one request at least `n_plus_one_min` times more than `base` did.
-/// A query that merely appeared once is a change, not a loop, and is left alone.
-pub fn diff_sql(base: HttpEvent, before: Vec<SqlEvent>, after: Vec<SqlEvent>, o: DiffOptions) -> Vec<Finding> {
+/// A query that merely appeared once is a change, not a loop, and is left alone. `usual` holds counts
+/// that are accepted besides those of `before`.
+pub fn diff_sql(base: HttpEvent, before: Vec<SqlEvent>, after: Vec<SqlEvent>, usual: Map<str, u64>, o: DiffOptions) -> Vec<Finding> {
     let was: Map<str, u64> = Map.new()
     let is_now: Map<str, u64> = Map.new()
     for q in before { was.insert(q.query.clone(), (was.lookup(q.query) ?? 0) + 1) }
     for q in after { is_now.insert(q.query.clone(), (is_now.lookup(q.query) ?? 0) + 1) }
     let out: Vec<Finding> = []
     is_now.for_each { query, n =>
-        let old = was.lookup(query) ?? 0
-        if n > 1 && n >= old + o.n_plus_one_min {
+        let old = std.num.max(was.lookup(query) ?? 0, usual.lookup(query) ?? 0)
+        if n > 1 && n >= old + o.n_plus_one_min && !frames_transaction(query) {
             out.push(Finding {
                 kind: .NPlusOne, seq: .Some(base.seq), endpoint: endpoint(base.method, base.path),
                 path: clip(query), before: "$old", after: "$n",
             })
         }
     }
+    out
+}
+
+/// A loop of transactions shows in the statements inside them.
+priv fn frames_transaction(query: str) -> bool { query.starts_with("BEGIN") || query.starts_with("COMMIT") || query.starts_with("ROLLBACK") }
+
+/// For each request of `t` whose statements were shared out by guessing, the most often any request
+/// to its endpoint ran each query. While requests overlap and carry no `traceparent`, one of them is
+/// credited with the statements of another, and its own count proves nothing.
+pub fn usual_counts(t: Trace) -> Map<u64, Map<str, u64>> {
+    let name_of: Map<u64, str> = Map.new()
+    let guessed: Vec<u64> = []
+    let busy_until: u64 = 0
+    for i in 0..t.http.len() {
+        let e = t.http[i]
+        name_of.insert(e.seq, endpoint(e.method, e.path))
+        let shares = e.start_us < busy_until || (i + 1 < t.http.len() && t.http[i + 1].start_us < e.start_us + e.duration_us)
+        if shares && header(e.req_headers, "traceparent") is .None { guessed.push(e.seq) }
+        busy_until = std.num.max(busy_until, e.start_us + e.duration_us)
+    }
+    let out: Map<u64, Map<str, u64>> = Map.new()
+    if guessed.is_empty() { return out }
+    let runs: Map<(u64, str), u64> = Map.new()
+    for q in t.sql { if q.parent is .Some(p) { runs.insert((p, q.query.clone()), (runs.lookup((p, q.query.clone())) ?? 0) + 1) } }
+    let most: Map<str, Map<str, u64>> = Map.new()
+    runs.for_each { k, n =>
+        let name = name_of.lookup(k.0) ?? ""
+        let counts = most.lookup(name) ?? Map.new()
+        counts.insert(k.1.clone(), std.num.max(counts.lookup(k.1) ?? 0, n))
+        most.insert(name, move counts)
+    }
+    for seq in guessed { if most.lookup(name_of.lookup(seq) ?? "") is .Some(counts) { out.insert(seq, counts) } }
     out
 }
 
@@ -247,7 +285,8 @@ pub fn diff_latency(base: Vec<HttpEvent>, now: Vec<HttpEvent>, o: DiffOptions) -
             let x = quantiles(before)
             let y = quantiles(after)
             if slower(x.p50, y.p50, o) { out.push(slow_finding(name, "p50", x.p50, y.p50)) }
-            if slower(x.p95, y.p95, o) { out.push(slow_finding(name, "p95", x.p95, y.p95)) }
+            let enough = before.len() >= o.min_samples_p95 && after.len() >= o.min_samples_p95
+            if enough && slower(x.p95, y.p95, o) { out.push(slow_finding(name, "p95", x.p95, y.p95)) }
         }
     }
     out

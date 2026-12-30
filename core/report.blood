@@ -27,6 +27,8 @@ pub enum ReportLine {
         p50_after_us: u64
         p95_before_us: u64
         p95_after_us: u64
+        /// Fields and headers sent as `[REDACTED]`, because no answer held a value for them.
+        masked: Vec<str>
     }
 }
 

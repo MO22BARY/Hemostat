@@ -45,6 +45,8 @@ priv fn stream_docs() -> Vec<StreamDoc> {
         StreamDoc { syntax: .Auto, secret: "Zw9<Kp4", input: "<password>Zw9<Kp4</password>", golden: "<password>[REDACTED]</password>" }
         StreamDoc { syntax: .Auto, secret: "Zw9Kp4", input: "name=\"otp\"\r\n\r\nZw9Kp4\r\n--b", golden: "name=\"otp\"\r\n\r\n[REDACTED]\r\n--b" }
         StreamDoc { syntax: .Form, secret: "Zw9;Kp4", input: "a=1&u%5Bpassword%5D=Zw9;Kp4&b=2", golden: "a=1&u%5Bpassword%5D=[REDACTED]&b=2" }
+        StreamDoc { syntax: .Auto, secret: "Zw9Kp4", input: "a %22pin%22%3A%22Zw9Kp4%22 end", golden: "a %22pin[REDACTED] end" }
+        StreamDoc { syntax: .Form, secret: "Zw9Kp4", input: "q=%22sk-Zw9Kp4%22&b=2", golden: "q=%[REDACTED]&b=2" }
     ]
 }
 

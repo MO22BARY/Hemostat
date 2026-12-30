@@ -23,6 +23,15 @@ pub struct Replayed {
     pub skipped: u64 = 0
     /// Requests the chaos plan lost.
     pub dropped: u64 = 0
+    /// Names of fields and headers that went out as `[REDACTED]`.
+    pub masked: Vec<str> = []
+}
+
+/// `recorded` with live values in it, noting what stays masked.
+priv fn prepare(mut out: Replayed, ids: hemostat.core.Rebinder, recorded: hemostat.core.HttpEvent) -> hemostat.core.HttpEvent {
+    let e = ids.request(recorded)
+    for name in hemostat.core.still_masked(e) { if !out.masked.contains(name) { out.masked.push(name.clone()) } }
+    e
 }
 
 /// Sends the requests of `t` one after another and stops early once `enough` says so. Recorded ids,
@@ -57,7 +66,7 @@ pub fn send_trace<E>(
             if fate.retried { times = 2 }
         }
         for _ in 0..times {
-            let answer = send(ids.request(recorded))?
+            let answer = send(prepare(mut out, ids, recorded))?
             for q in answer.sql {
                 // A statement that began before this request belongs to the one before it.
                 let owner = if q.start_us >= answer.http.start_us { Option.Some(seq) } else { previous }
@@ -135,7 +144,7 @@ pub fn send_overlapping<E>(
             }
             let now = std.sys.Clock.now() / 1000
             if !must_wait && due <= now {
-                let sent = wire(.Launch(ids.request(e)))?
+                let sent = wire(.Launch(prepare(mut out, ids, e)))?
                 owners.insert(sent.ticket, e.seq)
                 flying.push(Flying { ticket: sent.ticket, at: next, sent_us: now })
                 next += 1
@@ -166,11 +175,12 @@ pub fn compare(t: hemostat.core.Trace, r: Replayed, o: hemostat.core.DiffOptions
     for i in 0..t.http.len() { base.insert(t.http[i].seq, i) }
     let before = sql_by_request(t.sql)
     let after = sql_by_request(r.sql)
+    let usual = hemostat.core.usual_counts(t)
     let out: Vec<hemostat.core.Finding> = []
     for live in r.live {
         let recorded = t.http[base.lookup(live.seq) ?? 0]
         out.append_move(hemostat.core.diff_http(recorded, live, o))
-        out.append_move(hemostat.core.diff_sql(recorded, before.lookup(live.seq) ?? [], after.lookup(live.seq) ?? [], o))
+        out.append_move(hemostat.core.diff_sql(recorded, before.lookup(live.seq) ?? [], after.lookup(live.seq) ?? [], usual.lookup(live.seq) ?? Map.new(), o))
     }
     if latency { out.append_move(hemostat.core.diff_latency(t.http, r.live, o)) }
     out
@@ -211,7 +221,7 @@ pub fn build_report(
         summary: .Summary {
             findings: findings.len(), requests_changed: changed.len(), skipped: r.skipped, dropped: r.dropped,
             sql_before: t.sql.len(), sql_after: r.sql.len(),
-            p50_before_us: before.p50, p50_after_us: after.p50, p95_before_us: before.p95, p95_after_us: after.p95,
+            p50_before_us: before.p50, p50_after_us: after.p50, p95_before_us: before.p95, p95_after_us: after.p95, masked: r.masked.clone(),
         },
         findings: move findings,
     }
@@ -251,7 +261,7 @@ pub fn shrink_trace<E>(
     }
     let .Some((seq, symptom)) = hit else {
         let what = if status == 0 { "left a request unanswered" } else { "answered $status" }
-        fail hemostat.store.Failure { message: "the target never $what for the whole trace, so there is nothing to shrink" }
+        fail hemostat.store.Failure { message: "the target never $what for the whole trace, so there is nothing to shrink${masked_text(first.masked)}" }
     }
     let prefix: Vec<u64> = []
     for e in first.live { if !prefix.contains(e.seq) { prefix.push(e.seq) } }
@@ -273,6 +283,10 @@ pub fn shrink_trace<E>(
         }
     }
     Shrunk { trace: best, symptom, before: t.http.len(), tries: search.tries() + 1 + confirm, last }
+}
+
+priv fn masked_text(names: Vec<str>) -> str {
+    if names.is_empty() { "" } else { ". These went out as [REDACTED], which may be why: ${listed(names, ", ")} (use --header, or record with --keep-keys what is no secret)" }
 }
 
 pub fn name_of(s: Symptom) -> str {
