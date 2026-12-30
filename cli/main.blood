@@ -1,0 +1,147 @@
+namespace hemostat.cli
+
+const FOUND: u8 = 1
+const FAILED: u8 = 2
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Signals, std.sys.Threads, std.sys.Process } {
+    try {
+        // A server that hangs up mid-request is a finding and must not end the process.
+        std.sys.Process.ignore_sigpipe()
+        match cli.parse<Cli>(std.os.args())? {
+            .Record(a) => record(a)?
+            .Replay(a) => replay(a)?
+            .Chaos(a) => chaos(a)?
+            .Shrink(a) => shrink(a)?
+            .Mcp => {
+                serve_mcp()?
+                0
+            }
+            .Ui(a) => ui(a)?
+        }
+    } catch {
+        hemostat.store.Failure { message } => {
+            std.sys.Stdio.eprintln("hemostat: $message")
+            FAILED
+        }
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("hemostat: $message")
+            FAILED
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("hemostat: $message")
+            FAILED
+        }
+        u => cli.report(u),
+    }
+}
+
+priv fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("hemostat: $s") }
+
+priv fn print(s: str) needs { std.sys.Stdio } fails { hemostat.store.Failure } {
+    try { std.sys.Stdio.write_out(s)? } catch { e => fail hemostat.store.Failure { message: "cannot write to the terminal: $e" } }
+}
+
+priv fn record(a: RecordArgs) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Signals, std.sys.Threads } fails { hemostat.store.Failure } {
+    let r = record_live(a, { s => note(s) })?
+    note("saved ${hemostat.core.count(r.http, "request")} and ${hemostat.core.count(r.sql, "statement")} to ${a.out}")
+    if r.unparsed > 0 { note("${r.unparsed} connections were relayed but not recorded: they did not speak HTTP/1.1, PostgreSQL v3 or Redis") }
+    if r.dial_failures > 0 { note("${r.dial_failures} connections found no server at ${a.target}") }
+    0
+}
+
+/// Starts `hemostat-ui`, which is a program of its own so that this one needs no graphics
+/// libraries. The copy next to this executable is preferred to one on the PATH.
+priv fn ui(a: UiArgs) -> u8 needs { std.sys.Process, std.sys.Fs } fails { hemostat.store.Failure } {
+    let name = if std.os.target() is .Windows { "hemostat-ui.exe" } else { "hemostat-ui" }
+    let me = std.sys.Process.self_path() ?? ""
+    let slash = me.rfind("/") ?? me.rfind("\\") ?? 0
+    let beside = "${me[0..slash]}/$name"
+    let c = std.sys.command(if slash > 0 && (std.sys.Fs.exists(beside) ?? false) { beside } else { name })
+    c.args = [a.trace.clone()]
+    if a.report is .Some(r) { c.args.push(r.clone()) }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    try {
+        let _ = std.sys.Process.run(c)?
+        0
+    } catch {
+        // It has already said why on this terminal.
+        std.sys.Nonzero { .. } => FAILED
+        std.sys.IoError { .. } => fail hemostat.store.Failure { message: "cannot start $name; it comes in the same archive as hemostat" }
+    }
+}
+
+/// Removes a report an earlier run left, so that a run that fails leaves none behind.
+priv fn clear_report(o: ReportArgs) needs { std.sys.Fs } fails { hemostat.store.Failure } {
+    if o.out is .Some(path) && (std.sys.Fs.exists(path) ?? false) {
+        try { std.sys.Fs.remove(path)? } catch { e => fail hemostat.store.Failure { message: "cannot replace $path: $e" } }
+    }
+}
+
+/// Writes the report whole or not at all, and turns it into the exit code.
+priv fn deliver(r: hemostat.core.Report, o: ReportArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { hemostat.store.Failure } {
+    let lines = r.encode()
+    if o.out is .Some(path) {
+        try { std.sys.Fs.write_atomic(path, std.bytes.of_str(lines))? } catch { e => fail hemostat.store.Failure { message: "cannot write $path: $e" } }
+    }
+    print(if o.json { lines } else { report_text(r) })?
+    if r.findings.is_empty() { 0 } else { FOUND }
+}
+
+priv fn replay(a: ReplayArgs) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random } fails { hemostat.store.Failure } {
+    clear_report(a.report)?
+    if !(a.max_latency_ratio >= 1.0) { fail hemostat.store.Failure { message: "--max-latency-ratio must be 1 or more" } }
+    let t = hemostat.store.load_trace(a.trace)?
+    let s = open_sender(a.send)?
+    let r = run_live(s, t, pace(a.overlap, t.session.chaos)?)?
+    let o = hemostat.core.DiffOptions { ignore_fields: a.ignore_fields.clone(), max_latency_pct: (a.max_latency_ratio * 100.0).to_u64() }
+    let findings = compare(t, r, o, !a.no_latency)
+    deliver(build_report(t, r, move findings, fresh_id(), a.trace, s.target.url, t.session.chaos), a.report)?
+}
+
+priv fn chaos(a: ChaosArgs) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random } fails { hemostat.store.Failure } {
+    clear_report(a.report)?
+    let t = hemostat.store.load_trace(a.trace)?
+    let s = open_sender(a.send)?
+    let plan = a.plan.plan()?
+    if plan is .None { plan = t.session.chaos }
+    if plan is .None { fail hemostat.store.Failure { message: "chaos needs a fault: --jitter-ms, --drop-rate, --retry-rate or --reorder" } }
+    if a.save is .Some(path) {
+        let with_plan = t.clone()
+        with_plan.session.chaos = plan
+        hemostat.store.save_trace(path, with_plan, a.force)?
+    }
+    let r = run_live(s, t, .InTurn { chaos: plan })?
+    let findings = breakages(compare(t, r, hemostat.core.DiffOptions {}, false))
+    deliver(build_report(t, r, move findings, fresh_id(), a.trace, s.target.url, plan), a.report)?
+}
+
+@derive(std.Json)
+priv struct ShrinkLine { status: u64, endpoint: str, requests_before: u64, requests_after: u64, tries: u64, trace: str, sequence: Vec<str> }
+
+priv fn shrink(a: ShrinkArgs) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Process } fails { hemostat.store.Failure } {
+    let t = hemostat.store.load_trace(a.trace)?
+    if !a.force && (std.sys.Fs.exists(a.out) ?? false) { fail hemostat.store.Failure { message: "${a.out} already exists; pass --force to replace it" } }
+    let s = open_sender(a.send)?
+    let plan = a.plan.plan()?
+    if plan is .None { plan = t.session.chaos }
+    if a.reset_url is .None && a.reset_cmd is .None {
+        note("without --reset-url or --reset-cmd the server keeps its state between tries")
+    }
+    let search = Search { status: a.match_status, attempts: attempts(a.overlap, a.attempts), confirm: a.confirm }
+    let r = shrink_live(s, t, pace(a.overlap, plan)?, search, Reset { url: a.reset_url.clone(), cmd: a.reset_cmd.clone() }, { s => note(s) })?
+    let small = r.trace.clone()
+    small.session.chaos = plan
+    hemostat.store.save_trace(a.out, small, a.force)?
+    let steps: Vec<str> = ["#${e.seq} ${e.method} ${e.path}" for e in small.http]
+    if a.json {
+        print("${std.json.encode<ShrinkLine>(ShrinkLine {
+            status: r.symptom.status, endpoint: r.symptom.endpoint.clone(), requests_before: r.before,
+            requests_after: small.http.len(), tries: r.tries, trace: a.out.clone(), sequence: steps.clone(),
+        })}\n")?
+    } else {
+        print("${name_of(r.symptom)}\n${hemostat.core.count(r.before, "request")} reduced to ${small.http.len()} in ${r.tries} runs${if a.overlap { " with overlaps kept" } else { "" }}, saved to ${a.out}\n\n")?
+        for step in steps { print("  $step\n")? }
+    }
+    FOUND
+}

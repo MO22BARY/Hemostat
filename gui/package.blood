@@ -1,0 +1,12 @@
+/// `hemostat-ui`: the desktop viewer for traces and reports. A program of its own, so the command
+/// line needs no graphics libraries.
+Package {
+    name: "hemostat_gui"
+    version: "0.1.0"
+    entry: "hemostat.gui.main"
+    deps: [
+        Dep { name: "hemostat_core", caps: [] }
+        Dep { name: "hemostat_store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

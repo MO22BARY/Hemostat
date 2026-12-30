@@ -1,0 +1,43 @@
+namespace hemostat.gui
+
+/// Shows a trace, and next to it what a replay found.
+@derive(cli.Command)
+@cli.Command(name: "hemostat-ui", version: "0.1.0")
+pub struct Args {
+    @cli.Command(positional: true, value_name: "TRACE", help: "The trace to show")
+    trace: str,
+    @cli.Command(positional: true, value_name: "REPORT", help: "A report from `hemostat replay --out`")
+    report: Option<str>,
+    @cli.Command(value_name: "PNG", help: "Draw the window into a picture and exit")
+    headless_render: Option<str>,
+    @cli.Command(value_name: "N", default: "2", help: "Frames to draw before the picture is taken", hidden: true)
+    frames: u64,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try {
+        let a = cli.parse<Args>(std.os.args())?
+        let viewer = open(a.trace, a.report)?
+        let code = provide { ui.WindowHost } { ui.run("Hemostat", 1360.0, 820.0, move viewer, draw, on) }
+        if code == 2 { fail hemostat.store.Failure { message: "cannot open a window; this needs a graphics driver and a build with wgpu-native" } }
+        code
+    } catch {
+        hemostat.store.Failure { message } => {
+            std.sys.Stdio.eprintln("hemostat-ui: $message")
+            2
+        }
+        u => cli.report(u),
+    }
+}
+
+pub fn open(trace: str, report: Option<str>) -> Viewer needs { std.sys.Fs } fails { hemostat.store.Failure } {
+    let t = hemostat.store.load_trace(trace)?
+    let r: Option<hemostat.core.Report> = .None
+    if report is .Some(path) {
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail hemostat.store.Failure { message: "cannot read $path" } }
+        r = .Some(try { hemostat.core.Report.parse(text)? } catch {
+            hemostat.core.BadReport { line, why } => fail hemostat.store.Failure { message: "$path is not a report: $why (line $line)" }
+        })
+    }
+    Viewer.new(move t, r, trace)
+}

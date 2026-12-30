@@ -1,0 +1,123 @@
+namespace hemostat.wire
+
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// Plays one connection: `>` lines are client bytes and `<` lines server bytes, cut into pieces of
+/// `step` bytes. Answers one line per recorded exchange.
+priv fn play(turns: Vec<(bool, str)>, step: u64, max_body: u64) -> str {
+    let log = Recorder.new(RecorderOptions { max_body })
+    let t = HttpTap.new()
+    let now: u64 = 0
+    for turn in turns {
+        let bytes = text(turn.1)
+        let at: u64 = 0
+        while at < bytes.len() {
+            let n = std.num.min(step, bytes.len() - at)
+            now += 1
+            if turn.0 { t.client(bytes.view_of()[at..at + n], now, mut log) } else { t.server(bytes.view_of()[at..at + n], now, mut log) }
+            at += n
+        }
+    }
+    t.closed(now, mut log)
+    let out = ""
+    for e in log.take() {
+        let cut = hemostat.core.header(e.req_headers, hemostat.core.ELIDED) ?? hemostat.core.header(e.res_headers, hemostat.core.ELIDED) ?? ""
+        out.push("${e.seq} ${e.method} ${e.path} [${std.text.from_utf8_lossy(e.req_body)}] ${e.status} [${std.text.from_utf8_lossy(e.res_body)}] $cut\n")
+    }
+    if log.unparsed > 0 { out.push("unparsed\n") }
+    out
+}
+
+/// The same answer whether the bytes come whole, in sevens or one at a time.
+priv fn played(turns: Vec<(bool, str)>) -> str {
+    let whole = play(turns, 1_000_000, 1000)
+    if play(turns, 1, 1000) != whole || play(turns, 7, 1000) != whole { return "chunking changed the answer" }
+    whole
+}
+
+test "a sized exchange, then another on the same connection" {
+    assert played([
+        (true, "POST /a?x=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"), (false, "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"),
+        (true, "GET /b HTTP/1.1\r\n\r\n"), (false, "HTTP/1.1 204 No Content\r\n\r\n"),
+    ]) == "1 POST /a?x=1 [hello] 201 [ok] \n2 GET /b [] 204 [] \n"
+}
+
+test "chunked bodies are joined, with extensions and trailers" {
+    assert played([
+        (true, "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=1\r\n0123456789\r\n0\r\nT: 1\r\n\r\n"),
+        (false, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
+    ]) == "1 POST /a [abc0123456789] 200 [hi] \n"
+}
+
+test "pipelined requests pair with answers in order" {
+    assert played([
+        (true, "GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n"),
+        (false, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\naHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb"),
+    ]) == "1 GET /1 [] 200 [a] \n2 GET /2 [] 200 [b] \n"
+}
+
+test "interim answers, HEAD, close-delimited bodies and lost connections" {
+    assert played([
+        (true, "POST /a HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n"), (false, "HTTP/1.1 100 Continue\r\n\r\n"),
+        (true, "x"), (false, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        (true, "HEAD /b HTTP/1.1\r\n\r\n"), (false, "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n"),
+        (true, "GET /c HTTP/1.1\r\n\r\n"), (false, "HTTP/1.0 200 OK\r\n\r\nto the end"),
+    ]) == "1 POST /a [x] 200 [] \n2 HEAD /b [] 200 [] \n3 GET /c [] 200 [to the end] \n"
+    assert played([(true, "GET /a HTTP/1.1\r\n\r\n")]) == "1 GET /a [] 0 [] \n"
+    assert played([(true, "GET /a HTTP/1.1\r\n\r\n"), (false, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc")])
+        == "1 GET /a [] 200 [] connection closed mid-body\n"
+}
+
+test "an upgrade ends the recording of a connection, not the connection" {
+    assert played([
+        (true, "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\n\r\n"), (false, "HTTP/1.1 101 Switching Protocols\r\n\r\n\x01\x02 anything"), (true, "\x03 GET nonsense"),
+    ]) == "1 GET /ws [] 101 [] \n"
+}
+
+test "nonsense is counted and let through" {
+    assert played([(true, "\x16\x03\x01 not http at all\r\n\r\n")]) == "unparsed\n"
+    assert played([(true, "GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n")]) == "1 GET / [] 0 [] request unfinished\nunparsed\n"
+}
+
+test "a body over the limit is left out whole" {
+    let out = play([(true, "POST /a HTTP/1.1\r\nContent-Length: 6\r\n\r\nabcdef"), (false, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ny")], 2, 5)
+    assert out == "1 POST /a [] 200 [y] 6 bytes, over the limit\n"
+}
+
+test "what is recorded is decoded and redacted" {
+    let log = Recorder.new(RecorderOptions {})
+    let t = HttpTap.new()
+    let zipped = std.compress.gzip.compress(text(r#"{"token":"hunter2","a":1}"#))
+    t.client(text("GET /a?api_key=hunter2 HTTP/1.1\r\nCookie: sid=hunter2\r\nAuthorization: Bearer hunter2\r\n\r\n"), 1, mut log)
+    t.server(text("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: ${zipped.len()}\r\n\r\n"), 2, mut log)
+    t.server(zipped, 3, mut log)
+    let e = log.take()[0].clone()
+    assert std.text.from_utf8_lossy(e.res_body) == r#"{"token":"[REDACTED]","a":1}"#
+    assert e.path == "/a?api_key=[REDACTED]"
+    assert hemostat.core.header(e.req_headers, "cookie") == .Some("sid=[REDACTED]")
+    assert hemostat.core.header(e.res_headers, "content-encoding") is .None
+}
+
+test "a body in an unknown coding is not stored" {
+    let log = Recorder.new(RecorderOptions {})
+    let t = HttpTap.new()
+    t.client(text("GET /a HTTP/1.1\r\n\r\n"), 1, mut log)
+    t.server(text("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 7\r\n\r\nhunter2"), 2, mut log)
+    let done = log.take()
+    assert done[0].res_body.is_empty()
+    assert hemostat.core.header(done[0].res_headers, hemostat.core.ELIDED) == .Some("content-encoding br")
+}
+
+test "property: no byte soup makes the tap trap" {
+    let bits: Vec<str> = ["GET / HTTP/1.1\r\n", "\r\n", "Content-Length: 3\r\n", "Transfer-Encoding: chunked\r\n", "HTTP/1.1 200 OK\r\n", "0\r\n", "3\r\n", "abc", ":", " ", "\n", "FFFFFFFFFFFFFFFF\r\n"]
+    verify.property(seed: 21, trials: 800) { mut t =>
+        let log = Recorder.new(RecorderOptions {})
+        let tap = HttpTap.new()
+        for i in 0..t.pick(30) {
+            let piece = text(bits[t.pick(12)])
+            if t.bool() { tap.client(piece, i, mut log) } else { tap.server(piece, i, mut log) }
+        }
+        tap.closed(99, mut log)
+        tap.is_idle()
+    }
+}

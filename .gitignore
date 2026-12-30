@@ -1,0 +1,19 @@
+.blood/
+/dist/
+/target/
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+# Recordings can hold production traffic: keep them out of git unless added on purpose.
+*.trace
+*.trace-journal
+*.trace-wal
+*.trace-shm
+!examples/**/*.trace
+package-lock.json
+/hemostat
+/hemostat-ui
+__pycache__/
+node_modules/

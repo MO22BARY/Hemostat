@@ -1,0 +1,44 @@
+namespace hemostat.core
+
+test "headers and payloads round-trip" {
+    let hs: Vec<Header> = [Header { name: "A", value: "1: 2" }, Header { name: "Empty", value: "" }]
+    assert decode_headers(encode_headers(hs))? == hs
+    let body: Vec<u8> = [(i % 7).to_u8() for i in 0..5000u64]
+    assert pack(body).len() < 500 && unpack(pack(body))? == body
+    assert pack([]).is_empty() && unpack([])?.is_empty()
+}
+
+test "a damaged blob is an error, not a crash" {
+    assert (try unpack(b"not zstd at all")).is_err()
+    assert (try decode_headers(b"nocolon\n")).is_err()
+}
+
+test "compressed bodies are opened for the redactor, unknown codings are refused" {
+    let text = std.bytes.of_str("hello hello hello")
+    assert decode_body(std.compress.gzip.compress(text), "gzip") == .Some(text.clone())
+    assert decode_body(std.compress.zstd.compress(text), "ZSTD") == .Some(text.clone())
+    assert decode_body(std.compress.deflate.deflate_zlib(text), "deflate") == .Some(text.clone())
+    assert decode_body(text, "") == .Some(text.clone())
+    assert decode_body(text, "br") is .None
+    assert decode_body(text, "gzip") is .None
+}
+
+test "endpoints fold ids" {
+    assert endpoint("GET", "/a/12/b?x=1") == "GET /a/:id/b"
+    assert endpoint("GET", "/u/6f1c2a34-9d1e-4c4e-8a53-0123456789ab") == "GET /u/:id"
+    assert endpoint("GET", "/") == "GET /" && endpoint("GET", "/v2/facade") == "GET /v2/facade"
+}
+
+test "a report without its summary is refused" {
+    let r = Report {
+        run: .Run { version: 1, run_id: "r", trace: "t", target: "u", requests: 2, chaos: .Some(ChaosPlan { seed: 9 }) },
+        findings: [Finding { kind: .JsonAdded, seq: .Some(1), endpoint: "GET /", path: "$.a", after: "é" }],
+        summary: .Summary { findings: 1, requests_changed: 1, skipped: 0, dropped: 0, sql_before: 0, sql_after: 0, p50_before_us: 1, p50_after_us: 1, p95_before_us: 1, p95_after_us: 1 },
+    }
+    let text = r.encode()
+    let back = Report.parse(text)?
+    assert back.findings == r.findings && back.run == r.run && back.summary == r.summary
+    let lines = text.lines()
+    assert (try Report.parse("${lines[0]}\n${lines[1]}\n")).is_err()
+    assert (try Report.parse("$text{}\n")).is_err()
+}

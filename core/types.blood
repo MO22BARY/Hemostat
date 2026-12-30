@@ -1,0 +1,123 @@
+/// The records every other package passes around. Plain data, no behaviour that needs a host.
+namespace hemostat.core
+
+/// One header line. Names keep the case they had on the wire.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Added to the stored headers of a message whose body was not kept, with the reason as value.
+pub const ELIDED: str = "X-Hemostat-Elided"
+
+/// One HTTP exchange. `status` is 0 when the server closed without answering.
+@derive(Eq)
+pub struct HttpEvent {
+    pub seq: u64
+    /// Microseconds since the session started.
+    pub start_us: u64 = 0
+    pub duration_us: u64 = 0
+    pub method: str
+    /// Origin-form target: path plus query.
+    pub path: str
+    pub req_headers: Vec<Header> = []
+    pub req_body: Vec<u8> = []
+    pub status: u64 = 0
+    pub res_headers: Vec<Header> = []
+    pub res_body: Vec<u8> = []
+}
+
+/// One SQL statement seen on the wire.
+@derive(Eq, Show)
+pub struct SqlEvent {
+    pub seq: u64
+    /// The HTTP request that issued it, when one could be named.
+    pub parent: Option<u64> = .None
+    /// Text with every literal replaced by `?`, so it is safe to store and groups N+1 loops.
+    pub query: str
+    pub start_us: u64 = 0
+    pub duration_us: u64 = 0
+    pub rows_affected: u64 = 0
+}
+
+/// What `hemostat record` (or a chaos run) wrote down about itself.
+@derive(Eq, Show)
+pub struct Session {
+    pub id: str = ""
+    /// Unix milliseconds.
+    pub created_at: u64 = 0
+    pub target_url: str = ""
+    /// The seed that produced this trace; `None` for plain recordings.
+    pub chaos: Option<ChaosPlan> = .None
+    /// Whether every byte went through the redactor before it was stored.
+    pub redacted_verified: bool = false
+    /// Extra names the recording masked, so a replay masks the same ones before it compares.
+    pub redact_keys: Vec<str> = []
+}
+
+/// A whole recording in memory, ordered by `seq`.
+@derive(Eq)
+pub struct Trace {
+    pub session: Session
+    pub http: Vec<HttpEvent> = []
+    pub sql: Vec<SqlEvent> = []
+}
+
+/// The value of the first header called `name`, ignoring ASCII case.
+pub fn header(hs: Vec<Header>, name: str) -> Option<str> {
+    for h in hs {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// `path` without its query string: what requests to one endpoint share.
+pub fn path_only(path: str) -> str {
+    let end = path.find("?") ?? path.len()
+    path[0..end].clone()
+}
+
+/// `METHOD /path`, with ids folded to `:id` so `/users/1` and `/users/2` are one endpoint.
+pub fn endpoint(method: str, path: str) -> str {
+    let out = method.clone()
+    out.push(" ")
+    let first = true
+    let bare = path_only(path)
+    for part in bare.split("/") {
+        if !first { out.push("/") }
+        first = false
+        out.push(if is_id(part) { ":id" } else { part })
+    }
+    out
+}
+
+/// Whether a path segment names a row and not a route: all digits, or a long hex/uuid string.
+priv fn is_id(part: str) -> bool {
+    if part.is_empty() { return false }
+    let digits: u64 = 0
+    let hex: u64 = 0
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c >= '0' && c <= '9' { digits += 1 }
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '-' { hex += 1 }
+    }
+    digits == part.len() || (part.len() >= 16 && hex == part.len() && digits > 0)
+}
+
+/// The events of `t` whose `seq` is in `keep`, with the SQL they own.
+pub fn Trace.subset(t: Trace, keep: Vec<u64>) -> Trace {
+    let wanted: Set<u64> = Set.new()
+    for k in keep { let _ = wanted.insert(k) }
+    let out = Trace { session: t.session.clone() }
+    for e in t.http {
+        if wanted.contains(e.seq) { out.http.push(e.clone()) }
+    }
+    for q in t.sql {
+        if q.parent is .Some(p) && wanted.contains(p) { out.sql.push(q.clone()) }
+    }
+    out
+}
+
+/// `1 request`, `2 requests`.
+pub fn count(n: u64, thing: str) -> str { if n == 1 { "1 $thing" } else { "$n ${thing}s" } }

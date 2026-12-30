@@ -1,0 +1,41 @@
+namespace hemostat.core
+
+priv fn call(method: str, path: str, req: str, res: str) -> HttpEvent {
+    HttpEvent {
+        seq: 1, method: method.clone(), path: path.clone(), status: 200,
+        req_body: std.bytes.of_str(req), res_body: std.bytes.of_str(res),
+    }
+}
+
+test "an id the live server made up replaces the recorded one everywhere it is used" {
+    let r = Rebinder.new()
+    r.learn(call("POST", "/orders", "", r#"{"id":"rec-0001","no":7,"user_id":41}"#), call("POST", "/orders", "", r#"{"id":"live-900","no":8,"user_id":52}"#))
+    let out = r.request(call("PUT", "/orders/rec-0001/items?of=rec-0001&n=7", r#"{"order":"rec-0001","user_id":41,"count":41}"#, ""))
+    assert out.path == "/orders/live-900/items?of=live-900&n=7"
+    assert std.text.from_utf8_lossy(out.req_body) == r#"{"order":"live-900","user_id":52,"count":41}"#
+}
+
+test "parts of words and unknown values are left alone" {
+    let r = Rebinder.new()
+    r.learn(call("GET", "/", "", r#"{"id":"abcdef","list":["one"]}"#), call("GET", "/", "", r#"{"id":"zzzzzz","list":["two","three"]}"#))
+    let sent = call("GET", "/abcdefg/x", r#"{ "id" : "other" }"#, "")
+    let out = r.request(sent)
+    assert out.path == "/abcdefg/x"
+    assert out.req_body == sent.req_body
+}
+
+test "redacted cookies, tokens and fields are filled from the live answers" {
+    let r = Rebinder.new()
+    let live = call("POST", "/login", "", r#"{"access_token":"live-token","csrf_secret":"s1"}"#)
+    live.res_headers.push(Header { name: "Set-Cookie", value: "sid=live-sid; Path=/; HttpOnly" })
+    r.learn(call("POST", "/login", "", r#"{"access_token":"[REDACTED]","csrf_secret":"[REDACTED]"}"#), live)
+    let next = call("POST", "/buy", r#"{"csrf_secret":"[REDACTED]"}"#, "")
+    next.req_headers = [
+        Header { name: "Authorization", value: "Bearer [REDACTED]" },
+        Header { name: "Cookie", value: "sid=[REDACTED]; theme=dark" },
+    ]
+    let out = r.request(next)
+    assert out.req_headers[0].value == "Bearer live-token"
+    assert out.req_headers[1].value == "sid=live-sid; theme=dark"
+    assert std.text.from_utf8_lossy(out.req_body) == r#"{"csrf_secret":"s1"}"#
+}

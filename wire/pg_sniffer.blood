@@ -1,0 +1,232 @@
+/// Reads PostgreSQL wire protocol v3 as it passes: which statements ran, how long each took and
+/// how many rows it touched. Row data, parameters and passwords are skipped, never stored.
+///
+/// A client that asks for TLS is told the server has none, because an encrypted stream cannot be
+/// read. With `sslmode=prefer`, the default, it goes on in plain text; with `require` it refuses.
+namespace hemostat.wire
+
+const SSL_REQUEST: u64 = 80877103
+const GSS_REQUEST: u64 = 80877104
+/// Bytes kept of one message. A longer statement is normalised from its start.
+const MAX_MESSAGE: u64 = 256 * 1024
+
+/// Splits one direction into messages, buffering only the kinds that matter.
+struct PgFramer {
+    /// Whether the next message has no type byte.
+    startup: bool = false
+    head: Vec<u8> = []
+    kind: u8 = 0
+    left: u64 = 0
+    keep: bool = false
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_body: bool = false
+}
+
+/// What the server still owes an answer for.
+enum Owed {
+    Statement { shape: str, parent: Option<u64>, start_us: u64, rows: u64, simple: bool }
+    Sync
+}
+
+pub struct PgTap {
+    priv up: PgFramer = PgFramer { startup: true }
+    priv down: PgFramer = PgFramer {}
+    /// Statement name to its text, and portal name to the statement it was bound from.
+    priv prepared: Map<str, hemostat.core.SqlText> = Map.new()
+    priv portals: Map<str, str> = Map.new()
+    /// Answers owed, oldest first from `paid` on. Pipelined batches make this long.
+    priv owed: Vec<Owed> = []
+    priv paid: u64 = 0
+    priv opaque: bool = false
+}
+
+pub fn PgTap.new() -> PgTap { PgTap {} }
+
+/// Bytes from the client. What the server should see goes to `forward`; `reply` goes straight back
+/// to the client.
+pub fn PgTap.client(mut t: PgTap, bytes: [u8], now_us: u64, mut log: Recorder, mut forward: std.bytes.Bytes, mut reply: std.bytes.Bytes) {
+    let at: u64 = 0
+    // Until the startup message, bytes are held so an encryption request can be answered here.
+    while at < bytes.len() && t.up.startup && !t.opaque {
+        let b = bytes[at]
+        at += 1
+        t.up.head.push(b)
+        if t.up.head.len() < 8 { continue }
+        let code = be32(t.up.head.view_of()[4..8])
+        if be32(t.up.head.view_of()[0..4]) == 8 && (code == SSL_REQUEST || code == GSS_REQUEST) {
+            t.up.head.clear()
+            reply.push_byte('N')
+            continue
+        }
+        let len = be32(t.up.head.view_of()[0..4])
+        forward.push_bytes(t.up.head)
+        t.up.head.clear()
+        t.up.startup = false
+        if code >> 16 != 3 || len < 8 {
+            // A cancel request, or not PostgreSQL v3 at all.
+            t.opaque = true
+        } else {
+            t.up.left = len - 8
+            t.up.in_body = len > 8
+        }
+    }
+    if at < bytes.len() { forward.push_bytes(bytes[at..]) }
+    while at < bytes.len() && !t.opaque {
+        match next_message(mut t.up, bytes, mut at, true) {
+            .None => {}
+            .Some(0) => stop(mut t, mut log)
+            .Some(kind) => {
+                let body = std.bytes.Bytes.into_vec(std.mem.replace(mut t.up.body, std.bytes.Bytes.new()))
+                client_message(mut t, kind, body, now_us, mut log)
+            }
+        }
+    }
+}
+
+/// Bytes from the server.
+pub fn PgTap.server(mut t: PgTap, bytes: [u8], now_us: u64, mut log: Recorder) {
+    let at: u64 = 0
+    while at < bytes.len() && !t.opaque {
+        match next_message(mut t.down, bytes, mut at, false) {
+            .None => {}
+            .Some(0) => stop(mut t, mut log)
+            .Some(kind) => {
+                let body = std.bytes.Bytes.into_vec(std.mem.replace(mut t.down.body, std.bytes.Bytes.new()))
+                server_message(mut t, kind, body, now_us, mut log)
+            }
+        }
+    }
+}
+
+priv fn stop(mut t: PgTap, mut log: Recorder) {
+    log.unparsed += 1
+    t.opaque = true
+}
+
+priv fn be32(b: [u8]) -> u64 { (b[0].to_u64() << 24) | (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64() }
+
+/// The kind of the message that just ended, `Some(0)` for a broken length, or `None` for more input.
+priv fn next_message(mut f: PgFramer, bytes: [u8], mut at: u64, from_client: bool) -> Option<u8> {
+    while at < bytes.len() {
+        if !f.in_body {
+            f.head.push(bytes[at])
+            at += 1
+            if f.head.len() < 5 { continue }
+            let len = be32(f.head.view_of()[1..5])
+            f.kind = f.head[0]
+            f.head.clear()
+            if len < 4 || f.kind == 0 { return .Some(0) }
+            f.left = len - 4
+            f.keep = if from_client { f.kind == 'Q' || f.kind == 'P' || f.kind == 'B' || f.kind == 'E' || f.kind == 'C' }
+                else { f.kind == 'C' }
+            f.in_body = true
+        }
+        let n = std.num.min(f.left, bytes.len() - at)
+        if f.keep && f.body.len() < MAX_MESSAGE {
+            f.body.push_bytes(bytes[at..at + std.num.min(n, MAX_MESSAGE - f.body.len())])
+        }
+        at += n
+        f.left -= n
+        if f.left == 0 {
+            f.in_body = false
+            let kind = f.kind
+            f.kind = 0
+            // The rest of the startup message ends here too; it has no kind to report.
+            if kind != 0 { return .Some(kind) }
+        }
+    }
+    .None
+}
+
+/// The zero-terminated text at `at`, moving past it.
+priv fn c_string(b: Vec<u8>, mut at: u64) -> str {
+    let end = std.bytes.find_byte(b, at, b.len(), 0)
+    let s = std.text.from_utf8_lossy(b.view_of()[at..end])
+    at = std.num.min(end + 1, b.len())
+    s
+}
+
+priv fn client_message(mut t: PgTap, kind: u8, body: Vec<u8>, now_us: u64, mut log: Recorder) {
+    let at: u64 = 0
+    if kind == 'Q' {
+        let end = std.bytes.find_byte(body, 0, body.len(), 0)
+        let q = hemostat.core.normalize_sql(body.view_of()[0..end])
+        t.owed.push(.Statement { shape: q.shape.clone(), parent: log.owner(q.traceparent ?? ""), start_us: now_us, rows: 0, simple: true })
+    } else if kind == 'P' {
+        let name = c_string(body, mut at)
+        let end = std.bytes.find_byte(body, at, body.len(), 0)
+        t.prepared.insert(move name, hemostat.core.normalize_sql(body.view_of()[at..end]))
+    } else if kind == 'B' {
+        let portal = c_string(body, mut at)
+        t.portals.insert(move portal, c_string(body, mut at))
+    } else if kind == 'E' {
+        let portal = c_string(body, mut at)
+        let name = t.portals.lookup(portal) ?? ""
+        let shape = ""
+        let trace = ""
+        if t.prepared.get_view(name) is .Some(q) {
+            shape = q.shape.clone()
+            trace = q.traceparent ?? ""
+        }
+        t.owed.push(.Statement { shape: move shape, parent: log.owner(trace), start_us: now_us, rows: 0, simple: false })
+    } else if kind == 'C' && body.len() > 1 {
+        at = 1
+        let name = c_string(body, mut at)
+        if body[0] == 'S' { let _ = t.prepared.remove(name) } else { let _ = t.portals.remove(name) }
+    } else if kind == 'S' {
+        t.owed.push(.Sync)
+    }
+}
+
+priv fn server_message(mut t: PgTap, kind: u8, body: Vec<u8>, now_us: u64, mut log: Recorder) {
+    // Command complete, empty query, portal suspended: one statement answered.
+    if kind == 'C' || kind == 'I' || kind == 's' || kind == 'E' {
+        if t.paid >= t.owed.len() { return }
+        if t.owed[t.paid] is .Statement { shape, parent, start_us, rows, simple } {
+            let total = rows + (if kind == 'C' { rows_of(body) } else { 0 })
+            if simple {
+                // `a; b` in one message completes twice; it ends at ReadyForQuery.
+                t.owed[t.paid] = .Statement { shape: shape.clone(), parent, start_us, rows: total, simple }
+            } else {
+                log.add_sql(parent, shape, start_us, now_us, total)
+                pay(mut t)
+            }
+        }
+        if kind == 'E' {
+            // After an error the server skips everything up to the next Sync.
+            while t.paid < t.owed.len() && t.owed[t.paid] is .Statement { simple: false, parent, .. } {
+                log.release(parent)
+                pay(mut t)
+            }
+        }
+    } else if kind == 'Z' {
+        while t.paid < t.owed.len() {
+            let ends = match t.owed[t.paid] {
+                .Statement { shape, parent, start_us, rows, simple } => {
+                    if simple { log.add_sql(parent, shape, start_us, now_us, rows) }
+                    simple
+                }
+                .Sync => true,
+            }
+            pay(mut t)
+            if ends { return }
+        }
+    }
+}
+
+/// Strikes the oldest answer off the list, and the list itself once all are given.
+priv fn pay(mut t: PgTap) {
+    t.paid += 1
+    if t.paid == t.owed.len() {
+        t.owed.clear()
+        t.paid = 0
+    }
+}
+
+/// The count at the end of a tag such as `INSERT 0 5`; 0 for `BEGIN`.
+priv fn rows_of(body: Vec<u8>) -> u64 {
+    let at: u64 = 0
+    let tag = c_string(body, mut at)
+    let words = tag.split(" ")
+    std.num.parse_u64(words[words.len() - 1]) ?? 0
+}

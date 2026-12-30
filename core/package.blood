@@ -1,0 +1,8 @@
+/// The pure half of Hemostat: redaction, diffing, shrinking and chaos as state machines.
+/// `caps: []` is the architecture rule. Nothing in this package can reach a socket, a file or a clock.
+Package {
+    name: "hemostat_core"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

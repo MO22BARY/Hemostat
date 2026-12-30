@@ -1,0 +1,130 @@
+/// SQL text reduced to its shape. Literals become `?`, so two runs of one query look alike and no
+/// user data is stored.
+namespace hemostat.core
+
+pub struct SqlText {
+    /// The statement without literals, comments or extra white space.
+    pub shape: str
+    /// The `traceparent` from a sqlcommenter comment, when the application sent one.
+    pub traceparent: Option<str>
+}
+
+/// Reads `sql`. A literal or comment that never ends swallows the rest, so nothing leaks from a
+/// truncated statement.
+pub fn normalize_sql(sql: [u8]) -> SqlText {
+    let out = std.bytes.Bytes.with_capacity(sql.len())
+    let trace: Option<str> = .None
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let b = sql[i]
+        let next: u8 = if i + 1 < n { sql[i + 1] } else { 0 }
+        if b == '\'' {
+            // `E'..'` treats a backslash as an escape; a plain literal does not.
+            let escapes = i > 0 && (sql[i - 1] == 'E' || sql[i - 1] == 'e') && (i < 2 || !is_ident(sql[i - 2]))
+            if escapes { out.truncate(out.len() - 1) }
+            i = end_of_string(sql, i + 1, escapes)
+            literal(mut out)
+        } else if b == '"' {
+            let end = i + 1
+            while end < n && sql[end] != '"' { end += 1 }
+            end = std.num.min(end + 1, n)
+            out.push_bytes(sql[i..end])
+            i = end
+        } else if b == '-' && next == '-' {
+            while i < n && sql[i] != '\n' { i += 1 }
+            space(mut out)
+        } else if b == '/' && next == '*' {
+            let start = i
+            let depth: u64 = 1
+            i += 2
+            while i < n && depth > 0 {
+                if sql[i] == '*' && i + 1 < n && sql[i + 1] == '/' { depth -= 1; i += 2 }
+                else if sql[i] == '/' && i + 1 < n && sql[i + 1] == '*' { depth += 1; i += 2 }
+                else { i += 1 }
+            }
+            if trace is .None { trace = find_traceparent(sql[start..i]) }
+            space(mut out)
+        } else if b == '$' && dollar_tag(sql, i) is .Some(tag_len) {
+            i = end_of_dollar(sql, i, tag_len)
+            literal(mut out)
+        } else if b == '$' && next >= '0' && next <= '9' {
+            i += 1
+            while i < n && sql[i] >= '0' && sql[i] <= '9' { i += 1 }
+            literal(mut out)
+        } else if b >= '0' && b <= '9' {
+            while i < n && (is_ident(sql[i]) || sql[i] == '.') { i += 1 }
+            literal(mut out)
+        } else if is_ident(b) {
+            while i < n && is_ident(sql[i]) { out.push_byte(sql[i]); i += 1 }
+        } else if is_space(b) {
+            space(mut out)
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let shape = std.text.from_utf8_lossy(out)
+    SqlText { shape: fold_lists(shape.trim()), traceparent: trace }
+}
+
+priv fn is_ident(b: u8) -> bool { (is_word(b) && b != '-') || b >= 128 }
+
+priv fn literal(mut out: std.bytes.Bytes) { out.push_byte('?') }
+
+/// One space, unless the text is empty or already ends in one.
+priv fn space(mut out: std.bytes.Bytes) {
+    if out.len() > 0 && out.view_of()[out.len() - 1] != ' ' { out.push_byte(' ') }
+}
+
+priv fn end_of_string(sql: [u8], from: u64, escapes: bool) -> u64 {
+    let i = from
+    while i < sql.len() {
+        if escapes && sql[i] == '\\' { i += 2 }
+        else if sql[i] == '\'' {
+            if i + 1 < sql.len() && sql[i + 1] == '\'' { i += 2 } else { return i + 1 }
+        } else { i += 1 }
+    }
+    sql.len()
+}
+
+/// The length of the `$tag$` at `at`, when there is one.
+priv fn dollar_tag(sql: [u8], at: u64) -> Option<u64> {
+    let i = at + 1
+    while i < sql.len() {
+        if sql[i] == '$' { return .Some(i + 1 - at) }
+        if !is_ident(sql[i]) || (i == at + 1 && sql[i] >= '0' && sql[i] <= '9') { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn end_of_dollar(sql: [u8], at: u64, tag_len: u64) -> u64 {
+    let i = at + tag_len
+    while i + tag_len <= sql.len() {
+        if std.bytes.starts_with(sql[i..], sql[at..at + tag_len]) { return i + tag_len }
+        i += 1
+    }
+    sql.len()
+}
+
+/// `(?, ?, ?)` and `(?)` become `(?)`, and repeated row lists fold too, so a batch of 3 and a
+/// batch of 300 are one query.
+priv fn fold_lists(shape: str) -> str {
+    let s = shape.replace("?, ?", "?").replace("?,?", "?")
+    while s.contains("?, ?") || s.contains("?,?") { s = s.replace("?, ?", "?").replace("?,?", "?") }
+    while s.contains("(?), (?)") || s.contains("(?),(?)") {
+        s = s.replace("(?), (?)", "(?)").replace("(?),(?)", "(?)")
+    }
+    s
+}
+
+priv fn find_traceparent(comment: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_lossy(comment)
+    let at = (try text.find("traceparent='")).ok()
+    let .Some(start) = at else { return .None }
+    let rest = text[start + 13..].clone()
+    let end = rest.find("'") ?? rest.len()
+    .Some(rest[0..end].clone())
+}

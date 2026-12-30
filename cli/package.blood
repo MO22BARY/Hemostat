@@ -1,0 +1,13 @@
+/// The `hemostat` command: files, terminal, signals and the MCP server around the two other packages.
+Package {
+    name: "hemostat"
+    version: "0.1.0"
+    entry: "hemostat.cli.main"
+    deps: [
+        Dep { name: "hemostat_core", caps: [] }
+        Dep { name: "hemostat_wire", caps: [.Clock, .Net] }
+        Dep { name: "hemostat_store", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

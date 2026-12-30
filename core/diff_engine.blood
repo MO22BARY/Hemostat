@@ -1,0 +1,273 @@
+/// Compares a recorded exchange with its replay: status and headers, JSON cell by cell, SQL per
+/// request, and latency per endpoint.
+namespace hemostat.core
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DiffKind {
+    /// The status code changed.
+    Status
+    /// The replayed request got no answer.
+    NoResponse
+    /// A header with meaning to clients changed.
+    Header
+    JsonAdded
+    JsonRemoved
+    JsonChanged
+    /// The value stayed but its JSON type did not.
+    JsonType
+    /// Bodies that are not both JSON differ.
+    Body
+    /// One request now repeats a query it used to run fewer times.
+    NPlusOne
+    Latency
+}
+
+/// One difference. `path` says where in the exchange it is: a JSON path, a header name, a query.
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub kind: DiffKind
+    /// The request, or `None` for a finding about a whole endpoint.
+    pub seq: Option<u64> = .None
+    pub endpoint: str
+    pub path: str = ""
+    pub before: str = ""
+    pub after: str = ""
+}
+
+pub struct DiffOptions {
+    /// Field names (`timestamp`) ignored at any depth, or paths (`$.meta.id`) ignored exactly.
+    pub ignore_fields: Vec<str> = []
+    /// Highest accepted ratio of replayed to recorded latency, in percent.
+    pub max_latency_pct: u64 = 125
+    /// Slowdowns smaller than this are noise, whatever their ratio.
+    pub latency_floor_us: u64 = 5000
+    /// Endpoints seen fewer times than this get no latency verdict.
+    pub min_samples: u64 = 5
+    /// How many extra runs of one query inside one request count as an N+1.
+    pub n_plus_one_min: u64 = 2
+    /// Findings kept per body; the rest are counted in one last finding.
+    pub max_per_body: u64 = 50
+}
+
+/// Headers whose value is part of an API's contract. Others change on every run.
+const HEADERS_CHECKED: [str; 8] = [
+    "content-type", "location", "cache-control", "www-authenticate", "allow",
+    "access-control-allow-origin", "content-disposition", "retry-after",
+]
+
+/// Every difference between `base` and its replay `now`, latency aside.
+pub fn diff_http(base: HttpEvent, now: HttpEvent, o: DiffOptions) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let at = Finding { kind: .Status, seq: .Some(base.seq), endpoint: endpoint(base.method, base.path) }
+    if now.status == 0 && base.status != 0 {
+        out.push(Finding { kind: .NoResponse, before: "${base.status}", after: "", ..at.clone() })
+        return out
+    }
+    if base.status != now.status {
+        out.push(Finding { before: "${base.status}", after: "${now.status}", ..at.clone() })
+    }
+    for name in HEADERS_CHECKED {
+        let a = header(base.res_headers, name) ?? ""
+        let b = header(now.res_headers, name) ?? ""
+        if a != b && !ignored(name, name, o) {
+            out.push(Finding { kind: .Header, path: name.clone(), before: move a, after: move b, ..at.clone() })
+        }
+    }
+    // A body that was never stored cannot be compared.
+    if header(base.res_headers, ELIDED) is .None && header(now.res_headers, ELIDED) is .None {
+        diff_bodies(base.res_body, now.res_body, at, o, mut out)
+    }
+    out
+}
+
+priv fn diff_bodies(a: Vec<u8>, b: Vec<u8>, at: Finding, o: DiffOptions, mut out: Vec<Finding>) {
+    if a == b { return }
+    let ja = (try std.json.Value.parse_bytes(a)).ok()
+    let jb = (try std.json.Value.parse_bytes(b)).ok()
+    if ja is .Some(x) && jb is .Some(y) {
+        let found: Vec<Finding> = []
+        diff_json(x, y, "$", "", at, o, mut found)
+        let extra = if found.len() > o.max_per_body { found.len() - o.max_per_body } else { 0 }
+        found.truncate(o.max_per_body)
+        out.append_move(move found)
+        if extra > 0 {
+            out.push(Finding { kind: .JsonChanged, path: "$", after: "$extra more differences", ..at.clone() })
+        }
+        return
+    }
+    out.push(Finding { kind: .Body, before: clip(std.text.from_utf8_lossy(a)), after: clip(std.text.from_utf8_lossy(b)), ..at.clone() })
+}
+
+/// Walks both values together. `key` is the field name `path` ends in.
+priv fn diff_json(a: std.json.Value, b: std.json.Value, path: str, key: str, at: Finding, o: DiffOptions, mut out: Vec<Finding>) {
+    if ignored(path, key, o) { return }
+    if a.kind() != b.kind() {
+        out.push(Finding { kind: .JsonType, path: path.clone(), before: clip(a.encode()), after: clip(b.encode()), ..at.clone() })
+        return
+    }
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let here = field_path(path, k)
+            if b.get_view(k) is .Some(other) {
+                diff_json(values.get(i), other, here, k, at, o, mut out)
+            } else if !ignored(here, k, o) {
+                out.push(Finding { kind: .JsonRemoved, path: move here, before: clip(values.get(i).encode()), ..at.clone() })
+            }
+        }
+        if b is .Object { keys: bk, values: bv } {
+            for i in 0..bk.len() {
+                let k = bk.get(i)
+                let here = field_path(path, k)
+                if a.get_view(k) is .None && !ignored(here, k, o) {
+                    out.push(Finding { kind: .JsonAdded, path: move here, after: clip(bv.get(i).encode()), ..at.clone() })
+                }
+            }
+        }
+        return
+    }
+    if a.is_array() {
+        diff_lists(a, b, path, key, at, o, mut out)
+        return
+    }
+    if !same_scalar(a, b) {
+        out.push(Finding { kind: .JsonChanged, path: path.clone(), before: clip(a.encode()), after: clip(b.encode()), ..at.clone() })
+    }
+}
+
+/// Lines two lists up by their equal head and tail, so one inserted element is one finding and
+/// not a change to everything after it.
+priv fn diff_lists(a: std.json.Value, b: std.json.Value, path: str, key: str, at: Finding, o: DiffOptions, mut out: Vec<Finding>) {
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && same_at(a, head, b, head, path, o) { head += 1 }
+    let ea = a.len()
+    let eb = b.len()
+    if ea != eb {
+        while ea > head && eb > head && same_at(a, ea - 1, b, eb - 1, path, o) { ea -= 1; eb -= 1 }
+    }
+    for i in head..std.num.max(ea, eb) {
+        let here = "$path[$i]"
+        if i < ea && i < eb {
+            if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) { diff_json(x, y, here, key, at, o, mut out) }
+        } else if i < ea {
+            if a.at_view(i) is .Some(x) { out.push(Finding { kind: .JsonRemoved, path: here, before: clip(x.encode()), ..at.clone() }) }
+        } else if b.at_view(i) is .Some(y) {
+            out.push(Finding { kind: .JsonAdded, path: here, after: clip(y.encode()), ..at.clone() })
+        }
+    }
+}
+
+priv fn same_at(a: std.json.Value, i: u64, b: std.json.Value, j: u64, path: str, o: DiffOptions) -> bool {
+    if a.at_view(i) is .Some(x) && b.at_view(j) is .Some(y) {
+        let found: Vec<Finding> = []
+        diff_json(x, y, "$path[$i]", "", Finding { kind: .Body, endpoint: "" }, o, mut found)
+        return found.is_empty()
+    }
+    false
+}
+
+/// Numbers compare by value, so `1.0` equals `1`; ids too long for an `f64` compare by digits.
+priv fn same_scalar(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() {
+        let x = a.encode()
+        let y = b.encode()
+        if x == y { return true }
+        if x.len() > 15 || y.len() > 15 { return false }
+        return a.as_f64() == b.as_f64()
+    }
+    if a.is_str() { return a.as_str_view() == b.as_str_view() }
+    a.encode() == b.encode()
+}
+
+/// The path of field `key` of the object at `path`: `$.a.b`, or `$["odd key"]`.
+pub fn field_path(path: str, key: str) -> str {
+    for i in 0..key.len() {
+        if !is_word(key.byte(i)) { return "$path[${std.json.encode<str>(key)}]" }
+    }
+    "$path.$key"
+}
+
+priv fn ignored(path: str, key: str, o: DiffOptions) -> bool {
+    for f in o.ignore_fields {
+        if f == key && !key.is_empty() { return true }
+        if f.starts_with("$") && f == path { return true }
+    }
+    false
+}
+
+const CLIP: u64 = 200
+
+priv fn clip(s: str) -> str {
+    if s.len() <= CLIP { return s.clone() }
+    let end = s.floor_char_boundary(CLIP)
+    "${s[0..end]}... (${s.len()} bytes)"
+}
+
+/// Queries `now` repeats within one request at least `n_plus_one_min` times more than `base` did.
+/// A query that merely appeared once is a change, not a loop, and is left alone.
+pub fn diff_sql(base: HttpEvent, before: Vec<SqlEvent>, after: Vec<SqlEvent>, o: DiffOptions) -> Vec<Finding> {
+    let was: Map<str, u64> = Map.new()
+    let is_now: Map<str, u64> = Map.new()
+    for q in before { was.insert(q.query.clone(), (was.lookup(q.query) ?? 0) + 1) }
+    for q in after { is_now.insert(q.query.clone(), (is_now.lookup(q.query) ?? 0) + 1) }
+    let out: Vec<Finding> = []
+    is_now.for_each { query, n =>
+        let old = was.lookup(query) ?? 0
+        if n > 1 && n >= old + o.n_plus_one_min {
+            out.push(Finding {
+                kind: .NPlusOne, seq: .Some(base.seq), endpoint: endpoint(base.method, base.path),
+                path: clip(query), before: "$old", after: "$n",
+            })
+        }
+    }
+    out
+}
+
+/// Latency of one endpoint before and after, in microseconds.
+@derive(Copy, Eq, Show)
+pub struct Quantiles { pub p50: u64, pub p95: u64 }
+
+/// Nearest-rank p50 and p95.
+pub fn quantiles(samples: Vec<u64>) -> Quantiles {
+    if samples.is_empty() { return Quantiles { p50: 0, p95: 0 } }
+    let s = samples.clone()
+    s.sort()
+    let rank = (s.len() * 95 + 99) / 100
+    Quantiles { p50: s[(s.len() - 1) / 2], p95: s[rank - 1] }
+}
+
+/// Endpoints whose p50 or p95 grew past the ratio and the noise floor.
+pub fn diff_latency(base: Vec<HttpEvent>, now: Vec<HttpEvent>, o: DiffOptions) -> Vec<Finding> {
+    let a = by_endpoint(base)
+    let b = by_endpoint(now)
+    let out: Vec<Finding> = []
+    a.for_each { name, before =>
+        if b.get_view(name) is .Some(after) && before.len() >= o.min_samples && after.len() >= o.min_samples {
+            let x = quantiles(before)
+            let y = quantiles(after)
+            if slower(x.p50, y.p50, o) { out.push(slow_finding(name, "p50", x.p50, y.p50)) }
+            if slower(x.p95, y.p95, o) { out.push(slow_finding(name, "p95", x.p95, y.p95)) }
+        }
+    }
+    out
+}
+
+priv fn slower(before: u64, after: u64, o: DiffOptions) -> bool {
+    after > before + o.latency_floor_us && after * 100 > before * o.max_latency_pct
+}
+
+priv fn slow_finding(name: str, quantile: str, before: u64, after: u64) -> Finding {
+    Finding { kind: .Latency, endpoint: name.clone(), path: quantile.clone(), before: "${before}us", after: "${after}us" }
+}
+
+priv fn by_endpoint(events: Vec<HttpEvent>) -> Map<str, Vec<u64>> {
+    let m: Map<str, Vec<u64>> = Map.new()
+    for e in events {
+        let k = endpoint(e.method, e.path)
+        let v = m.lookup(k) ?? []
+        v.push(e.duration_us)
+        m.insert(move k, move v)
+    }
+    m
+}

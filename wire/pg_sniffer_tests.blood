@@ -1,0 +1,123 @@
+namespace hemostat.wire
+
+/// One typed message.
+priv fn msg(kind: str, body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(kind)
+    b.push_u32_be((body.len() + 4).to_u32())
+    b.push_str(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn startup() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let params = "user\0ada\0\0"
+    b.push_u32_be((params.len() + 8).to_u32())
+    b.push_u32_be(196608u32)
+    b.push_str(params)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+/// Plays a session in pieces of `step` bytes; one line per statement, then what the server saw
+/// and what the client was told.
+priv fn play_pg(turns: Vec<(bool, Vec<u8>)>, step: u64) -> (str, Vec<u8>, Vec<u8>) {
+    let log = Recorder.new(RecorderOptions {})
+    let _ = log.begin([])
+    let t = PgTap.new()
+    let fwd = std.bytes.Bytes.new()
+    let reply = std.bytes.Bytes.new()
+    for turn in turns {
+        let at: u64 = 0
+        while at < turn.1.len() {
+            let n = std.num.min(step, turn.1.len() - at)
+            let piece = turn.1.view_of()[at..at + n]
+            if turn.0 { t.client(piece, 1, mut log, mut fwd, mut reply) } else { t.server(piece, 5, mut log) }
+            at += n
+        }
+    }
+    let out = ""
+    for q in log.sql { out.push("${q.parent ?? 0} ${q.query} ${q.rows_affected} ${q.duration_us}\n") }
+    if log.unparsed > 0 { out.push("unparsed\n") }
+    (move out, std.bytes.Bytes.into_vec(move fwd), std.bytes.Bytes.into_vec(move reply))
+}
+
+test "a simple query, two statements in one, and rows counted" {
+    let turns: Vec<(bool, Vec<u8>)> = [
+        (true, startup()), (false, join([msg("R", "\0\0\0\0"), msg("Z", "I")])),
+        (true, msg("Q", "SELECT * FROM t WHERE id = 7\0")),
+        (false, join([msg("T", "x"), msg("D", "C\0\0\0\u{9}secret"), msg("C", "SELECT 3\0"), msg("Z", "I")])),
+        (true, msg("Q", "INSERT INTO t VALUES (1); DELETE FROM t\0")),
+        (false, join([msg("C", "INSERT 0 1\0"), msg("C", "DELETE 4\0"), msg("Z", "I")])),
+    ]
+    let want = "1 SELECT * FROM t WHERE id = ? 3 4\n1 INSERT INTO t VALUES (?); DELETE FROM t 5 4\n"
+    for step in [1u64, 3, 1000] {
+        let (got, fwd, reply) = play_pg(turns, step)
+        assert got == want && reply.is_empty()
+        assert fwd == join([startup(), turns[2].1.clone(), turns[4].1.clone()])
+    }
+}
+
+test "prepared statements run many times are many statements" {
+    let bind = join([msg("B", "\0s1\0\0\0\0\0\0\0"), msg("E", "\0\0\0\0\0"), msg("S", "")])
+    let answer = join([msg("2", ""), msg("C", "SELECT 1\0"), msg("Z", "I")])
+    let (got, _, _) = play_pg([
+        (true, startup()), (true, join([msg("P", "s1\0SELECT n FROM u WHERE id = $1\0\0\0"), msg("S", "")])), (false, join([msg("1", ""), msg("Z", "I")])),
+        (true, bind.clone()), (false, answer.clone()), (true, bind.clone()), (false, answer.clone()),
+    ], 5)
+    assert got == "1 SELECT n FROM u WHERE id = ? 1 4\n1 SELECT n FROM u WHERE id = ? 1 4\n"
+}
+
+test "an error skips the rest of its pipeline and the next one still pairs up" {
+    let run = join([msg("B", "\0a\0"), msg("E", "\0\0\0\0\0")])
+    let (got, _, _) = play_pg([
+        (true, startup()), (true, join([msg("P", "a\0SELECT 1\0"), run.clone(), run.clone(), msg("S", ""), run.clone(), msg("S", "")])),
+        (false, join([msg("1", ""), msg("2", ""), msg("E", "Sboom\0\0"), msg("Z", "I"), msg("2", ""), msg("C", "SELECT 8\0"), msg("Z", "I")])),
+    ], 4)
+    assert got == "1 SELECT ? 0 4\n1 SELECT ? 8 4\n"
+}
+
+test "an encryption request is declined without telling the server" {
+    let ssl: Vec<u8> = [0, 0, 0, 8, 4, 210, 22, 47]
+    let (got, fwd, reply) = play_pg([(true, ssl), (true, startup()), (true, msg("Q", "SELECT 1\0")), (false, join([msg("C", "SELECT 1\0"), msg("Z", "I")]))], 1)
+    assert got == "1 SELECT ? 1 4\n" && reply == b"N"
+    assert fwd == join([startup(), msg("Q", "SELECT 1\0")])
+}
+
+test "a password never reaches the log and a broken stream is let through" {
+    let (got, fwd, _) = play_pg([(true, startup()), (true, msg("p", "hunter2\0"))], 2)
+    assert got == "" && std.text.from_utf8_lossy(fwd).contains("hunter2")
+    let (bad, _, _) = play_pg([(true, startup()), (true, [81, 0, 0, 0, 1, 9, 9])], 100)
+    assert bad == "unparsed\n"
+}
+
+test "statements find their request by trace id, else the newest open one" {
+    let log = Recorder.new(RecorderOptions {})
+    let id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let a = log.begin([hemostat.core.Header { name: "Traceparent", value: "00-$id-00f067aa0ba902b7-01" }])
+    let b = log.begin([])
+    assert log.owner("") == .Some(b)
+    assert log.owner("00-$id-aaaaaaaaaaaaaaaa-01") == .Some(a)
+    log.finish(hemostat.core.HttpEvent { seq: b, method: "GET", path: "/" }, "", "")
+    assert log.owner("") == .Some(a)
+    log.finish(hemostat.core.HttpEvent { seq: a, method: "GET", path: "/" }, "", "")
+    assert log.owner("") is .None
+}
+
+test "overlapping requests share statements instead of the last one taking them all" {
+    let log = Recorder.new(RecorderOptions {})
+    for _ in 0..3 { let _ = log.begin([]) }
+    let first = log.owner("")
+    let second = log.owner("")
+    assert first == .Some(3) && second == .Some(2)
+    log.add_sql(first, "SELECT ?", 0, 1, 1)
+    assert log.owner("") == .Some(3)
+    assert log.owner("") == .Some(1)
+    // Everyone is waiting: a request that runs statements side by side.
+    assert log.owner("") == .Some(3)
+}

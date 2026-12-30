@@ -1,0 +1,68 @@
+/// How headers and bodies become the blobs of a `.trace` file.
+namespace hemostat.core
+
+/// Bumped when a stored column changes meaning.
+pub const TRACE_FORMAT: u64 = 1
+/// Largest blob a reader will unpack: a corrupt or hostile file cannot claim more.
+pub const MAX_BLOB: u64 = 256 * 1024 * 1024
+
+pub struct BadBlob { why: str }
+
+/// `Name: value` lines. A line break inside a value cannot occur in a parsed header.
+pub fn encode_headers(hs: Vec<Header>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for h in hs {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value.replace("\n", " "))
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_headers(bytes: Vec<u8>) -> Vec<Header> fails { BadBlob } {
+    let text = std.text.from_utf8_lossy(bytes)
+    let out: Vec<Header> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let at = (try line.find(": ")).ok()
+        let .Some(end) = at else { fail BadBlob { why: "header line without a colon" } }
+        out.push(Header { name: line[0..end].clone(), value: line[end + 2..].clone() })
+    }
+    out
+}
+
+/// zstd, or nothing at all for an empty payload.
+pub fn pack(bytes: [u8]) -> Vec<u8> {
+    if bytes.len() == 0 { [] } else { std.compress.zstd.compress(bytes) }
+}
+
+pub fn unpack(blob: [u8]) -> Vec<u8> fails { BadBlob } {
+    if blob.len() == 0 { return [] }
+    try { std.compress.zstd.decompress(blob, MAX_BLOB)? } catch { _ => fail BadBlob { why: "damaged zstd payload" } }
+}
+
+/// `body` with its `Content-Encoding` undone, or `None` when it cannot be: the recorder then stores
+/// a placeholder, because bytes it cannot read are bytes it cannot redact.
+pub fn decode_body(body: [u8], encoding: str) -> Option<Vec<u8>> {
+    let out = body.to_vec()
+    let codings = std.text.ascii_lower_str(encoding)
+    let list = codings.split(",")
+    for i in 0..list.len() {
+        // Codings are listed in the order they were applied.
+        let c = list[list.len() - 1 - i].trim()
+        if c.is_empty() || c == "identity" { continue }
+        if out.is_empty() { continue }
+        let next: Option<Vec<u8>> = if c == "gzip" || c == "x-gzip" {
+            (try std.compress.gzip.decompress(out, MAX_BLOB)).ok()
+        } else if c == "deflate" {
+            let options = std.compress.deflate.Options { max_out: MAX_BLOB, ..std.compress.deflate.Options.default() }
+            (try std.compress.deflate.inflate_zlib(out, options)).ok()
+        } else if c == "zstd" {
+            (try std.compress.zstd.decompress(out, MAX_BLOB)).ok()
+        } else { .None }
+        let .Some(plain) = next else { return .None }
+        out = plain.clone()
+    }
+    .Some(out)
+}

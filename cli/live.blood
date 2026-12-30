@@ -1,0 +1,315 @@
+/// The commands against real sockets, files and signals. `main` prints; these return.
+namespace hemostat.cli
+
+/// How long a server gets to come back after `--reset-cmd`.
+const READY_NS: u64 = 15_000_000_000
+/// How long a replay waits for the server to connect to `--sqlite-listen`.
+const FEED_WAIT_NS: u64 = 500_000_000
+/// Events wait at most this long before they are on disk.
+const COMMIT_US: u64 = 200_000
+const BATCH_EVENTS: u64 = 256
+const BATCH_BYTES: u64 = 4_194_304
+/// Batches waiting for the writer thread before the network thread waits for it.
+const QUEUED_BATCHES: u64 = 64
+
+/// What a command needs to know to send requests.
+pub struct Sender {
+    target: Target
+    headers: Vec<hemostat.core.Header>
+    timeout_ns: u64
+    db: Databases
+}
+
+/// The database listeners a command was asked for.
+pub struct Databases {
+    pg: Option<hemostat.wire.Route> = .None
+    redis: Option<hemostat.wire.Route> = .None
+    feed: Option<std.sys.SocketAddr> = .None
+}
+
+priv fn open_databases(a: DatabaseArgs) -> Databases needs { std.sys.Dns } fails { hemostat.store.Failure } {
+    Databases {
+        pg: route(a.pg_listen, a.pg_target, 5432)?, redis: route(a.redis_listen, a.redis_target, 6379)?,
+        feed: if a.sqlite_listen is .Some(at) { .Some(parse_listen(at)?) } else { .None },
+    }
+}
+
+priv fn relay_config(http: Option<hemostat.wire.Route>, db: Databases) -> hemostat.wire.RelayConfig {
+    hemostat.wire.RelayConfig { http, pg: db.pg, redis: db.redis, feed: db.feed }
+}
+
+pub fn open_sender(a: SendArgs) -> Sender needs { std.sys.Dns } fails { hemostat.store.Failure } {
+    Sender {
+        target: parse_target(a.target)?, headers: parse_headers(a.header)?, timeout_ns: a.timeout_ms * 1_000_000,
+        db: open_databases(a.db)?,
+    }
+}
+
+priv fn route(listen: Option<str>, target: Option<str>, port: u16) -> Option<hemostat.wire.Route> needs { std.sys.Dns } fails { hemostat.store.Failure } {
+    if listen is .Some(l) && target is .Some(t) {
+        return .Some(hemostat.wire.Route { listen: parse_listen(l)?, target: resolve(t, port)? })
+    }
+    .None
+}
+
+/// A random name for a session or a run.
+pub fn fresh_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let n = std.sys.Clock.now()
+    for b in (try std.sys.Random.bytes(7)).ok() ?? [] { n = (n << 8) ^ b.to_u64() }
+    std.text.fmt_hex_u64(n, 16)
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// A relay that only sends: no HTTP listener, and those for databases that `s` asks for.
+priv fn open_client(s: Sender) -> hemostat.wire.Relay needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { hemostat.store.Failure } {
+    let log = hemostat.wire.Recorder.new(hemostat.wire.RecorderOptions {})
+    let relay = try { hemostat.wire.Relay.open(relay_config(.None, s.db), move log)? } catch {
+        e => fail hemostat.store.Failure { message: "cannot listen for the database: $e" }
+    }
+    if s.db.feed is .Some(_) {
+        // The server is running already and has to notice this listener before the first request,
+        // or its first statements are missed. One that connects only when it has something to say
+        // is not waited for long.
+        let deadline = std.sys.Clock.now() + FEED_WAIT_NS
+        while relay.live() == 0 && std.sys.Clock.now() < deadline { relay.turn(20_000_000) ?? () }
+    }
+    relay
+}
+
+/// Sends `t` over `relay`. A target that never answered at all is an error of the run and not a
+/// finding: nothing was tested.
+priv fn send_live(mut relay: hemostat.wire.Relay, s: Sender, t: hemostat.core.Trace, pace: Pace, stop: Option<Symptom>) -> Replayed needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { hemostat.store.Failure } {
+    let _ = relay.drain()
+    let failures = relay.troubles().1
+    let answered = false
+    let chaos = match pace {
+        .InTurn { chaos } => chaos
+        .Overlapping => return send_overlapping<hemostat.store.Failure>(t, { ask =>
+            match ask {
+                .Launch(e) => Landed { ticket: relay.launch(s.target.addr, e.req_headers, hemostat.core.encode_request(e, s.headers), s.timeout_ns) }
+                .Land { wait_us } => {
+                    let http = try { relay.landed(wait_us * 1000)? } catch { bad => fail hemostat.store.Failure { message: "network error: $bad" } }
+                    answered = check_answers(relay, s, answered, http, failures)?
+                    let (_, sql) = relay.drain()
+                    Landed { http, sql }
+                }
+            }
+        }, { e => is_wanted(stop, e) })?
+    }
+    send_trace<hemostat.store.Failure>(t, chaos, { e =>
+        let bytes = hemostat.core.encode_request(e, s.headers)
+        let http = try { relay.exchange(s.target.addr, bytes, s.timeout_ns)? } catch { bad => fail hemostat.store.Failure { message: "network error: $bad" } }
+        answered = check_answers(relay, s, answered, [http.clone()], failures)?
+        let (_, sql) = relay.drain()
+        Answer { http, sql }
+    }, { e => is_wanted(stop, e) })?
+}
+
+priv fn is_wanted(stop: Option<Symptom>, e: hemostat.core.HttpEvent) -> bool { if stop is .Some(symptom) { symptom.matches(e) } else { false } }
+
+/// Whether the target has answered by now. Fails when it has not and no connection was accepted.
+priv fn check_answers(relay: hemostat.wire.Relay, s: Sender, before: bool, answers: Vec<hemostat.core.HttpEvent>, failures: u64) -> bool fails { hemostat.store.Failure } {
+    let answered = before
+    for e in answers { if e.status != 0 { answered = true } }
+    if !answered && !answers.is_empty() && relay.troubles().1 > failures { fail hemostat.store.Failure { message: "nothing is listening at ${s.target.url}" } }
+    answered
+}
+
+/// The pace a command asks for. A plan that moves requests says nothing about how moved requests
+/// overlap, so it is one or the other.
+pub fn pace(overlap: bool, chaos: Option<hemostat.core.ChaosPlan>) -> Pace fails { hemostat.store.Failure } {
+    if !overlap { return .InTurn { chaos } }
+    if chaos is .Some(_) { fail hemostat.store.Failure { message: "--overlap keeps the recorded timing, so it cannot be combined with chaos faults" } }
+    .Overlapping
+}
+
+/// A race is not lost at every try, so one passing run proves little.
+pub fn attempts(overlap: bool, asked: Option<u64>) -> u64 { std.num.max(asked ?? (if overlap { 10 } else { 1 }), 1) }
+
+/// Sends the whole of `t` once.
+pub fn run_live(s: Sender, t: hemostat.core.Trace, pace: Pace) -> Replayed needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { hemostat.store.Failure } {
+    let relay = open_client(s)?
+    let r = try send_live(mut relay, s, t, pace, .None)
+    relay.close()
+    r?
+}
+
+/// What a shrink looks for and how hard: the failing status, how often a sequence is sent before it
+/// counts as passing, and how often the result has to fail.
+@derive(Copy)
+pub struct Search { status: u64, attempts: u64, confirm: u64 }
+
+/// How the server gets back to its first state before each try.
+pub struct Reset { url: Option<str>, cmd: Option<str> }
+
+pub fn shrink_live(s: Sender, t: hemostat.core.Trace, pace: Pace, search: Search, reset: Reset, say: |str|) -> Shrunk needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns } fails { hemostat.store.Failure } {
+    let relay = open_client(s)?
+    let r = try shrink_trace<hemostat.store.Failure>(t, search.status, search.confirm, { part, symptom =>
+        let tried: u64 = 0
+        while true {
+            relay.hang_up()
+            put_back(mut relay, s, reset)?
+            let r = send_live(mut relay, s, part, pace, .Some(symptom.clone()))?
+            tried += 1
+            if tried >= search.attempts { return r }
+            for e in r.live { if symptom.matches(e) { return r } }
+        }
+        Replayed {}
+    }, say)
+    relay.close()
+    r?
+}
+
+priv fn put_back(mut relay: hemostat.wire.Relay, s: Sender, reset: Reset) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns } fails { hemostat.store.Failure } {
+    if reset.cmd is .Some(cmd) {
+        let windows = std.os.target() is .Windows
+        let c = std.sys.command(if windows { "cmd" } else { "sh" })
+        c.args = if windows { ["/d", "/c", cmd.clone()] } else { ["-c", cmd.clone()] }
+        // A server the command leaves running must not hold a pipe this process waits on.
+        c.stdout = .Null
+        c.stderr = .Inherit
+        try { let _ = std.sys.Process.run(c)? } catch {
+            std.sys.IoError { kind, .. } => fail hemostat.store.Failure { message: "--reset-cmd did not start: $kind" }
+            std.sys.Nonzero { .. } => fail hemostat.store.Failure { message: "--reset-cmd failed: $cmd" }
+        }
+        wait_ready(s.target)?
+    }
+    if reset.url is .Some(url) {
+        let at = split_url(url)
+        let where = parse_target(at.0)?
+        let post = hemostat.core.HttpEvent { seq: 0, method: "POST", path: at.1, req_headers: [hemostat.core.Header { name: "Host", value: where.addr.text() }] }
+        let answer = try { relay.exchange(where.addr, hemostat.core.encode_request(post, []), s.timeout_ns)? } catch { e => fail hemostat.store.Failure { message: "--reset-url failed: $e" } }
+        if answer.status < 200 || answer.status > 299 { fail hemostat.store.Failure { message: "--reset-url answered ${answer.status}; the server was not reset" } }
+        relay.hang_up()
+    }
+}
+
+/// `http://host:port/path` as its two halves.
+priv fn split_url(url: str) -> (str, str) {
+    let from: u64 = if url.starts_with("http://") { 7 } else { 0 }
+    let slash = (try url[from..].find("/")).ok()
+    if slash is .Some(at) { (url[0..from + at].clone(), url[from + at..].clone()) } else { (url.clone(), "/") }
+}
+
+priv fn wait_ready(target: Target) needs { std.sys.Net, std.sys.Clock } fails { hemostat.store.Failure } {
+    let deadline = std.sys.Clock.now() + READY_NS
+    while std.sys.Clock.now() < deadline {
+        match move try std.sys.Net.connect(target.addr, .None) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    fail hemostat.store.Failure { message: "${target.url} did not come back after --reset-cmd" }
+}
+
+/// What `record` did.
+@derive(Copy)
+pub struct Recorded { pub http: u64, pub sql: u64, pub unparsed: u64, pub dial_failures: u64 }
+
+/// Relays and records until a signal arrives.
+pub fn record_live(a: RecordArgs, say: |str|) -> Recorded needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Signals, std.sys.Threads } fails { hemostat.store.Failure } {
+    let target = parse_target(a.target)?
+    let config = relay_config(.Some(hemostat.wire.Route { listen: parse_listen(a.listen)?, target: target.addr }), open_databases(a.db)?)
+    let session = hemostat.core.Session {
+        id: fresh_id(), created_at: now_ms(), target_url: target.url.clone(), redacted_verified: !a.no_redact, redact_keys: a.redact_keys.clone(),
+    }
+    let log = hemostat.wire.Recorder.new(recorder_options(a))
+    let relay = try { hemostat.wire.Relay.open(config, move log)? } catch { e => fail hemostat.store.Failure { message: "cannot listen: $e" } }
+    let done = try record_with(mut relay, a, session, say)
+    relay.close()
+    done?
+}
+
+/// What the network thread hands to the writer thread.
+struct Batch { http: Vec<hemostat.wire.RawEvent>, sql: Vec<hemostat.core.SqlEvent> }
+
+linear struct WriterJob { queue: std.sync.Channel<Batch>, writer: hemostat.store.TraceWriter, options: hemostat.wire.RecorderOptions }
+
+/// Redacting, packing and storing cost several times what forwarding does, so they have a thread of
+/// their own. The queue is bounded: a disk that cannot keep up slows the traffic instead of
+/// filling the memory.
+priv fn write_batches(move job: WriterJob) -> std.Result<(u64, u64), hemostat.store.Failure> needs { std.sys.Fs } {
+    let WriterJob { queue, writer, options } = move job
+    let w = move writer
+    let failed: Option<hemostat.store.Failure> = .None
+    while failed is .None && (try queue.recv()).ok() is .Some(batch) {
+        let http = [hemostat.wire.clean(e, options) for e in batch.http]
+        failed = (try w.append(http, batch.sql)).err()
+    }
+    // Closing first makes the network thread's next `send` fail instead of wait.
+    queue.close()
+    queue.release()
+    let counts = (w.http, w.sql)
+    w.close()
+    if failed is .Some(e) { .Err(e) } else { .Ok(counts) }
+}
+
+priv fn record_with(mut relay: hemostat.wire.Relay, a: RecordArgs, session: hemostat.core.Session, say: |str|) -> Recorded needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Threads } fails { hemostat.store.Failure } {
+    // Before the writer thread starts, so that it inherits the blocked signals.
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { e => fail hemostat.store.Failure { message: "cannot watch for Ctrl-C: $e" } }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let writer = hemostat.store.TraceWriter.create(a.out, session, a.force)?
+    let queue = std.sync.Channel.new<Batch>(QUEUED_BATCHES)
+    let sink = queue.sink()
+    let job = WriterJob { queue: move queue, writer: move writer, options: recorder_options(a) }
+    match move std.sys.Thread.spawn(move job, write_batches) {
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let WriterJob { queue: q, writer: w, options: _ } = move arg
+            sink.release()
+            q.release()
+            w.close()
+            fail hemostat.store.Failure { message: "cannot start the writer thread: $error" }
+        }
+        .Ok(thread) => {
+            say("recording http on port ${relay.port(.Http)} for ${session.target_url} into ${a.out}; Ctrl-C ends it")
+            for (speaks, name) in [(hemostat.wire.Speaks.Pg, "postgres"), (hemostat.wire.Speaks.Redis, "redis"), (hemostat.wire.Speaks.Feed, "sqlite reports")] {
+                let port = relay.port(speaks)
+                if port != 0 { say("recording $name on port $port") }
+            }
+            let done = try pump(mut relay, sink, signals)
+            sink.release()
+            let saved = std.sys.Thread.join(move thread)
+            let counts = saved?
+            done?
+            Recorded { http: counts.0, sql: counts.1, unparsed: relay.troubles().0, dial_failures: relay.troubles().1 }
+        }
+    }
+}
+
+priv fn recorder_options(a: RecordArgs) -> hemostat.wire.RecorderOptions {
+    hemostat.wire.RecorderOptions { redact: !a.no_redact, redact_keys: a.redact_keys.clone(), max_body: a.max_body }
+}
+
+/// Runs the relay until a signal comes or the writer thread gives up.
+priv fn pump(mut relay: hemostat.wire.Relay, sink: std.sync.Sink<Batch>, signals: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { hemostat.store.Failure } {
+    let http: Vec<hemostat.wire.RawEvent> = []
+    let sql: Vec<hemostat.core.SqlEvent> = []
+    let bytes: u64 = 0
+    let sent = relay.now_us()
+    let running = true
+    while running {
+        try { relay.turn(50_000_000)? } catch { e => fail hemostat.store.Failure { message: "network error: $e" } }
+        let now = relay.now_us()
+        let due = now - sent >= COMMIT_US
+        if due && (try std.sys.Signals.try_recv(signals)).ok() is .Some(.Some(_)) {
+            running = false
+            relay.disconnect()
+        }
+        let (h, q) = relay.drain_raw()
+        for e in h { bytes += e.size() }
+        http.append_move(move h)
+        sql.append_move(move q)
+        if due || !running || http.len() + sql.len() >= BATCH_EVENTS || bytes >= BATCH_BYTES {
+            sent = now
+            bytes = 0
+            if http.is_empty() && sql.is_empty() { continue }
+            let batch = Batch { http: std.mem.take(mut http), sql: std.mem.take(mut sql) }
+            if sink.send(move batch).is_err() { return }
+        }
+    }
+}

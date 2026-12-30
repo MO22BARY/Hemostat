@@ -1,0 +1,141 @@
+/// Where finished exchanges and statements land, and where a statement finds the request that
+/// caused it. Pure: the relay feeds it, the storage layer empties it.
+namespace hemostat.wire
+
+/// An exchange as it crossed the wire, secrets included. The storage layer takes `HttpEvent`s, and
+/// `clean` is the way from one to the other; it is slow enough to run on another thread.
+pub struct RawEvent {
+    priv event: hemostat.core.HttpEvent
+    /// Why a body is incomplete, or empty.
+    priv req_cut: str
+    priv res_cut: str
+}
+
+pub struct RecorderOptions {
+    pub redact: bool = true
+    /// Extra field and header names to mask.
+    pub redact_keys: Vec<str> = []
+    /// Longest body kept per message.
+    pub max_body: u64 = 8_388_608
+}
+
+/// A request that has started and not been answered.
+struct OpenRequest {
+    seq: u64
+    trace_id: str
+    /// Statements credited to this request that the database has not finished.
+    running: u64 = 0
+}
+
+pub struct Recorder {
+    /// Finished exchanges, in the order they finished.
+    pub raw: Vec<RawEvent> = []
+    pub sql: Vec<hemostat.core.SqlEvent> = []
+    /// Connections that stopped being HTTP/1.1 or PostgreSQL v3 as this parser knows them. They are
+    /// relayed all the same.
+    pub unparsed: u64 = 0
+    pub options: RecorderOptions
+    priv open: Vec<OpenRequest> = []
+    priv next_http: u64 = 1
+    priv next_sql: u64 = 1
+}
+
+pub fn Recorder.new(move options: RecorderOptions) -> Recorder { Recorder { options: move options } }
+
+pub fn Recorder.max_body(r: Recorder) -> u64 { r.options.max_body }
+
+/// Numbers a request as its head arrives, so `seq` is arrival order across connections.
+pub fn Recorder.begin(mut r: Recorder, headers: Vec<hemostat.core.Header>) -> u64 {
+    let seq = r.next_http
+    r.next_http += 1
+    r.open.push(OpenRequest { seq, trace_id: trace_id(hemostat.core.header(headers, "traceparent") ?? "") })
+    seq
+}
+
+/// Files a finished exchange. `cut` says why a body is incomplete, or is empty.
+pub fn Recorder.finish(mut r: Recorder, move e: hemostat.core.HttpEvent, req_cut: str, res_cut: str) {
+    r.forget(e.seq)
+    r.raw.push(RawEvent { event: move e, req_cut: req_cut.clone(), res_cut: res_cut.clone() })
+}
+
+/// Request `seq` is over, and later statements cannot be its own.
+pub fn Recorder.forget(mut r: Recorder, seq: u64) { r.open.retain { o => o.seq != seq } }
+
+/// Body bytes held, for a caller that bounds its queue.
+pub fn RawEvent.size(e: RawEvent) -> u64 { e.event.req_body.len() + e.event.res_body.len() }
+
+/// Takes the exchanges finished since the last call, cleaned.
+pub fn Recorder.take(mut r: Recorder) -> Vec<hemostat.core.HttpEvent> {
+    let raw = std.mem.take(mut r.raw)
+    [clean(e, r.options) for e in raw]
+}
+
+/// The storable form: bodies decoded, headers of the wire form dropped, secrets masked.
+pub fn clean(raw: RawEvent, o: RecorderOptions) -> hemostat.core.HttpEvent {
+    let ev = raw.event.clone()
+    clean_side(mut ev.req_headers, mut ev.req_body, raw.req_cut, o)
+    clean_side(mut ev.res_headers, mut ev.res_body, raw.res_cut, o)
+    if o.redact { ev.path = hemostat.core.redact_target(ev.path, o.redact_keys) }
+    ev
+}
+
+/// Opens the body's coding, redacts it, and drops the headers that described the wire form.
+priv fn clean_side(mut headers: Vec<hemostat.core.Header>, mut body: Vec<u8>, cut: str, o: RecorderOptions) {
+    let reason = cut.clone()
+    let coding = hemostat.core.header(headers, "content-encoding") ?? ""
+    let kind = hemostat.core.header(headers, "content-type") ?? ""
+    headers.retain { h =>
+        !(std.text.eq_ignore_ascii_case(h.name, "content-encoding") || std.text.eq_ignore_ascii_case(h.name, "content-length")
+            || std.text.eq_ignore_ascii_case(h.name, "transfer-encoding"))
+    }
+    if reason.is_empty() && !coding.is_empty() {
+        match hemostat.core.decode_body(body, coding) {
+            .Some(plain) => body = plain.clone()
+            // Bytes that cannot be read cannot be redacted either.
+            .None => reason = "content-encoding $coding"
+        }
+    }
+    if !reason.is_empty() {
+        body = []
+        headers.push(hemostat.core.Header { name: hemostat.core.ELIDED.clone(), value: move reason })
+    }
+    if o.redact { hemostat.core.redact_side(mut headers, mut body, kind, o.redact_keys) }
+}
+
+/// The request a statement starting now belongs to: the one with the same trace id, or else the
+/// request that started last among those not already waiting for a statement. With one request in
+/// flight that is exact; with several and no `traceparent` it is a guess.
+pub fn Recorder.owner(mut r: Recorder, traceparent: str) -> Option<u64> {
+    if r.open.is_empty() { return .None }
+    let id = trace_id(traceparent)
+    let at = r.open.len() - 1
+    let known = false
+    for i in 0..r.open.len() { if !id.is_empty() && r.open[i].trace_id == id { at = i; known = true } }
+    if !known {
+        for i in 0..r.open.len() { if r.open[i].running == 0 { at = i } }
+    }
+    r.open[at].running += 1
+    .Some(r.open[at].seq)
+}
+
+pub fn Recorder.add_sql(mut r: Recorder, parent: Option<u64>, query: str, start_us: u64, end_us: u64, rows: u64) {
+    r.release(parent)
+    r.sql.push(hemostat.core.SqlEvent {
+        seq: r.next_sql, parent, query: query.clone(), start_us, duration_us: end_us - start_us, rows_affected: rows,
+    })
+    r.next_sql += 1
+}
+
+/// `parent` no longer waits for one of its statements.
+pub fn Recorder.release(mut r: Recorder, parent: Option<u64>) {
+    let .Some(seq) = parent else { return }
+    for i in 0..r.open.len() {
+        if r.open[i].seq == seq && r.open[i].running > 0 { r.open[i].running -= 1 }
+    }
+}
+
+/// The 32 hex digits in the middle of a W3C `traceparent`.
+priv fn trace_id(traceparent: str) -> str {
+    let parts = traceparent.split("-")
+    if parts.len() >= 3 && parts[1].len() == 32 { parts[1].clone() } else { "" }
+}

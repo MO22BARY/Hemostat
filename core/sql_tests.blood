@@ -1,0 +1,39 @@
+namespace hemostat.core
+
+priv fn shape(s: str) -> str { normalize_sql(std.bytes.of_str(s)).shape }
+
+test "literals and parameters become one placeholder" {
+    assert shape("SELECT * FROM users WHERE id = 42 AND name = 'O''Brien'") == "SELECT * FROM users WHERE id = ? AND name = ?"
+    assert shape("SELECT  1.5e3,\n\t$1 , t1.c2") == "SELECT ? , t1.c2"
+    assert shape(r"SELECT E'a\'b', x") == "SELECT ?, x"
+    assert shape(r"SELECT 'a\', x") == "SELECT ?, x"
+    assert shape(r"SELECT $$it's$$, $q$a$$b$q$, x") == "SELECT ?, x"
+    assert shape(r#"SELECT "Col 1" FROM "T""#) == r#"SELECT "Col 1" FROM "T""#
+}
+
+test "batches of any size share a shape" {
+    assert shape("INSERT INTO t VALUES (1,2),(3,4),(5,6)") == "INSERT INTO t VALUES (?)"
+    assert shape("SELECT * FROM t WHERE id IN (1, 2, 3)") == shape("SELECT * FROM t WHERE id IN (9)")
+}
+
+test "comments go, and sqlcommenter's traceparent is kept" {
+    let q = normalize_sql(std.bytes.of_str("SELECT 1 /*a='b',traceparent='00-ab-cd-01'*/ -- hi\nFROM t"))
+    assert q.shape == "SELECT ? FROM t"
+    assert q.traceparent == .Some("00-ab-cd-01")
+}
+
+test "a statement cut inside a literal leaks nothing" {
+    assert shape("SELECT * FROM t WHERE k = 'hunter2") == "SELECT * FROM t WHERE k = ?"
+    assert shape(r"SELECT $x$hunter2") == "SELECT ?"
+    assert shape("SELECT /* hunter2") == "SELECT"
+}
+
+test "property: any quoted text disappears" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let body = ""
+        for _ in 0..t.pick(12) {
+            body.push(["Z", "''", "\\", r"$$", "--", "/*", "\n", "\"", " "][t.pick(9)])
+        }
+        shape("SELECT a FROM b WHERE c = '$body' AND d = 1") == "SELECT a FROM b WHERE c = ? AND d = ?"
+    }
+}

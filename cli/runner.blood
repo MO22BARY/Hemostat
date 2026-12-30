@@ -1,0 +1,285 @@
+/// Sending a trace, comparing the answers, and the search for a shorter one. Everything here talks
+/// to the server through a `send` closure, so tests run it against a function.
+namespace hemostat.cli
+
+/// One request's answer, with the statements the server ran while giving it.
+pub struct Answer { http: hemostat.core.HttpEvent, sql: Vec<hemostat.core.SqlEvent> }
+
+/// How the requests of a trace follow each other.
+@derive(Copy)
+pub enum Pace {
+    /// One after another, with the faults of a chaos plan if there is one.
+    InTurn { chaos: Option<hemostat.core.ChaosPlan> }
+    /// As they were recorded: a request waits only for the ones that had ended before it began.
+    Overlapping
+}
+
+/// What came back from sending a trace.
+pub struct Replayed {
+    /// Answers in the order the requests were sent, redacted, numbered as in the recording.
+    pub live: Vec<hemostat.core.HttpEvent> = []
+    pub sql: Vec<hemostat.core.SqlEvent> = []
+    /// Requests that cannot be sent again.
+    pub skipped: u64 = 0
+    /// Requests the chaos plan lost.
+    pub dropped: u64 = 0
+}
+
+/// Sends the requests of `t` one after another and stops early once `enough` says so. Recorded ids,
+/// cookies and tokens are swapped for the ones the live server hands out.
+pub fn send_trace<E>(
+    t: hemostat.core.Trace,
+    chaos: Option<hemostat.core.ChaosPlan>,
+    send: |hemostat.core.HttpEvent| -> Answer fails E,
+    enough: |hemostat.core.HttpEvent| -> bool,
+) -> Replayed needs { std.sys.Clock } fails E {
+    let out = Replayed {}
+    let ids = hemostat.core.Rebinder.new()
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..t.http.len() { at.insert(t.http[i].seq, i) }
+    let seqs: Vec<u64> = [e.seq for e in t.http]
+    let order = if chaos is .Some(plan) { plan.order(seqs) } else { seqs }
+    let previous: Option<u64> = .None
+    for seq in order {
+        let recorded = t.http[at.lookup(seq) ?? 0]
+        if hemostat.core.unsendable(recorded) is .Some(_) {
+            out.skipped += 1
+            continue
+        }
+        let times: u64 = 1
+        if chaos is .Some(plan) {
+            let fate = plan.fate(seq)
+            if fate.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(fate.delay_ms.to_i64())) }
+            if fate.dropped {
+                out.dropped += 1
+                continue
+            }
+            if fate.retried { times = 2 }
+        }
+        for _ in 0..times {
+            let answer = send(ids.request(recorded))?
+            for q in answer.sql {
+                // A statement that began before this request belongs to the one before it.
+                let owner = if q.start_us >= answer.http.start_us { Option.Some(seq) } else { previous }
+                out.sql.push(hemostat.core.SqlEvent { parent: owner, ..q.clone() })
+            }
+            previous = .Some(seq)
+            if settle(mut out, mut ids, t.session, recorded, answer.http, enough) { return out }
+        }
+    }
+    out
+}
+
+/// Files the answer to `recorded` and says whether it is the one the caller was waiting for.
+priv fn settle(
+    mut out: Replayed, mut ids: hemostat.core.Rebinder, session: hemostat.core.Session,
+    recorded: hemostat.core.HttpEvent, answer: hemostat.core.HttpEvent, enough: |hemostat.core.HttpEvent| -> bool,
+) -> bool {
+    let live = answer.clone()
+    live.seq = recorded.seq
+    live.method = recorded.method.clone()
+    live.path = recorded.path.clone()
+    ids.learn(recorded, live)
+    let stop = enough(live)
+    if session.redacted_verified { hemostat.core.redact_event(mut live, session.redact_keys) }
+    out.live.push(move live)
+    stop
+}
+
+/// What `send_overlapping` asks of the network.
+pub enum Wire {
+    Launch(hemostat.core.HttpEvent)
+    /// Wait up to this many microseconds for an answer.
+    Land { wait_us: u64 }
+}
+
+/// `ticket` answers a `Launch`; the rest answers a `Land`, with tickets for `seq` and `parent`.
+pub struct Landed { ticket: u64 = 0, http: Vec<hemostat.core.HttpEvent> = [], sql: Vec<hemostat.core.SqlEvent> = [] }
+
+/// A request on the wire: its ticket, its place in the trace, and when it was sent.
+@derive(Copy)
+struct Flying { ticket: u64, at: u64, sent_us: u64 }
+
+const LONG_WAIT_US: u64 = 1_000_000
+
+/// Sends `t` with the overlaps it was recorded with. A request leaves once every request that had
+/// ended before it began has been answered, and as long after the others as it did then. Once
+/// `enough` says so nothing new is sent, but what is on the wire still counts: the other half of a
+/// race may be there.
+pub fn send_overlapping<E>(
+    t: hemostat.core.Trace,
+    wire: |Wire| -> Landed fails E,
+    enough: |hemostat.core.HttpEvent| -> bool,
+) -> Replayed needs { std.sys.Clock } fails E {
+    let out = Replayed {}
+    let ids = hemostat.core.Rebinder.new()
+    let flying: Vec<Flying> = []
+    let owners: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    let stop = false
+    while (!stop && next < t.http.len()) || !flying.is_empty() {
+        let wait_us = LONG_WAIT_US
+        if !stop && next < t.http.len() {
+            let e = t.http[next]
+            if hemostat.core.unsendable(e) is .Some(_) {
+                out.skipped += 1
+                next += 1
+                continue
+            }
+            let must_wait = false
+            let due: u64 = 0
+            for f in flying {
+                let other = t.http[f.at]
+                if other.start_us + other.duration_us <= e.start_us { must_wait = true }
+                else if e.start_us > other.start_us { due = std.num.max(due, f.sent_us + e.start_us - other.start_us) }
+            }
+            let now = std.sys.Clock.now() / 1000
+            if !must_wait && due <= now {
+                let sent = wire(.Launch(ids.request(e)))?
+                owners.insert(sent.ticket, e.seq)
+                flying.push(Flying { ticket: sent.ticket, at: next, sent_us: now })
+                next += 1
+                continue
+            }
+            if !must_wait { wait_us = std.num.min(wait_us, due - now) }
+        }
+        let landed = wire(.Land { wait_us })?
+        for q in landed.sql {
+            let owner: Option<u64> = if q.parent is .Some(p) { owners.lookup(p) } else { .None }
+            out.sql.push(hemostat.core.SqlEvent { parent: owner, ..q.clone() })
+        }
+        for answer in landed.http {
+            for i in 0..flying.len() {
+                if flying[i].ticket != answer.seq { continue }
+                if settle(mut out, mut ids, t.session, t.http[flying[i].at], answer, enough) { stop = true }
+                flying.retain { f => f.ticket != answer.seq }
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Everything that differs between the recording and `r`.
+pub fn compare(t: hemostat.core.Trace, r: Replayed, o: hemostat.core.DiffOptions, latency: bool) -> Vec<hemostat.core.Finding> {
+    let base: Map<u64, u64> = Map.new()
+    for i in 0..t.http.len() { base.insert(t.http[i].seq, i) }
+    let before = sql_by_request(t.sql)
+    let after = sql_by_request(r.sql)
+    let out: Vec<hemostat.core.Finding> = []
+    for live in r.live {
+        let recorded = t.http[base.lookup(live.seq) ?? 0]
+        out.append_move(hemostat.core.diff_http(recorded, live, o))
+        out.append_move(hemostat.core.diff_sql(recorded, before.lookup(live.seq) ?? [], after.lookup(live.seq) ?? [], o))
+    }
+    if latency { out.append_move(hemostat.core.diff_latency(t.http, r.live, o)) }
+    out
+}
+
+priv fn sql_by_request(events: Vec<hemostat.core.SqlEvent>) -> Map<u64, Vec<hemostat.core.SqlEvent>> {
+    let m: Map<u64, Vec<hemostat.core.SqlEvent>> = Map.new()
+    for q in events {
+        if q.parent is .Some(p) {
+            let at = m.ensure_default(p)
+            m.push_at(at, q.clone())
+        }
+    }
+    m
+}
+
+/// The findings that are the server's fault under injected faults: it broke, or stopped answering.
+/// A lost or repeated request is expected to change ordinary answers.
+pub fn breakages(findings: Vec<hemostat.core.Finding>) -> Vec<hemostat.core.Finding> {
+    [f.clone() for f in findings if f.kind is .NoResponse || (f.kind is .Status && f.after.starts_with("5") && !f.before.starts_with("5"))]
+}
+
+pub fn build_report(
+    t: hemostat.core.Trace, r: Replayed, move findings: Vec<hemostat.core.Finding>,
+    run_id: str, trace_path: str, target: str, chaos: Option<hemostat.core.ChaosPlan>,
+) -> hemostat.core.Report {
+    let sent: Set<u64> = Set.new()
+    for e in r.live { let _ = sent.insert(e.seq) }
+    let before = hemostat.core.quantiles([e.duration_us for e in t.http if sent.contains(e.seq)])
+    let after = hemostat.core.quantiles([e.duration_us for e in r.live])
+    let changed: Set<u64> = Set.new()
+    for f in findings { if f.seq is .Some(s) { let _ = changed.insert(s) } }
+    hemostat.core.Report {
+        run: .Run {
+            version: hemostat.core.TRACE_FORMAT, run_id: run_id.clone(), trace: trace_path.clone(), target: target.clone(),
+            requests: r.live.len(), chaos,
+        },
+        summary: .Summary {
+            findings: findings.len(), requests_changed: changed.len(), skipped: r.skipped, dropped: r.dropped,
+            sql_before: t.sql.len(), sql_after: r.sql.len(),
+            p50_before_us: before.p50, p50_after_us: after.p50, p95_before_us: before.p95, p95_after_us: after.p95,
+        },
+        findings: move findings,
+    }
+}
+
+/// The failure a shrink looks for: this status from this endpoint, or from any when it is empty.
+@derive(Eq, Show)
+pub struct Symptom { pub status: u64, pub endpoint: str = "" }
+
+pub fn Symptom.matches(s: Symptom, e: hemostat.core.HttpEvent) -> bool {
+    e.status == s.status && (s.endpoint.is_empty() || hemostat.core.endpoint(e.method, e.path) == s.endpoint)
+}
+
+pub struct Shrunk {
+    pub trace: hemostat.core.Trace
+    pub symptom: Symptom
+    pub before: u64
+    pub tries: u64
+    /// The answers of the last check.
+    pub last: Replayed
+}
+
+/// Reduces `t` to a sequence that still gives `status` and stops doing so when any one request is
+/// left out. `attempt` puts the server back to its first state and sends one trace, stopping at
+/// the symptom.
+pub fn shrink_trace<E>(
+    t: hemostat.core.Trace,
+    status: u64,
+    confirm: u64,
+    attempt: |hemostat.core.Trace, Symptom| -> Replayed fails E,
+    say: |str|,
+) -> Shrunk fails { hemostat.store.Failure, E } {
+    let first = attempt(t, Symptom { status })?
+    let hit: Option<(u64, Symptom)> = .None
+    for e in first.live {
+        if e.status == status { hit = .Some((e.seq, Symptom { status, endpoint: hemostat.core.endpoint(e.method, e.path) })); break }
+    }
+    let .Some((seq, symptom)) = hit else {
+        let what = if status == 0 { "left a request unanswered" } else { "answered $status" }
+        fail hemostat.store.Failure { message: "the target never $what for the whole trace, so there is nothing to shrink" }
+    }
+    let prefix: Vec<u64> = []
+    for e in first.live { if !prefix.contains(e.seq) { prefix.push(e.seq) } }
+    prefix.sort()
+    say("the full trace fails at request $seq: ${name_of(symptom)}; searching ${hemostat.core.count(prefix.len(), "request")}")
+    let hints: Vec<Vec<u64>> = [[seq], hemostat.core.dependency_closure(t, seq), [s for s in hemostat.core.same_subject(t, seq) if prefix.contains(s)]]
+    let search = hemostat.core.Shrinker.new(prefix, hints)
+    while search.next() is .Some(seqs) {
+        let again = fails_the_same(attempt(t.subset(seqs), symptom)?, symptom)
+        if again { say("try ${search.tries()}: ${hemostat.core.count(seqs.len(), "request")} still enough") }
+        search.report(again)
+    }
+    let best = t.subset(search.best())
+    let last = first
+    for n in 0..confirm {
+        last = attempt(best, symptom)?
+        if !fails_the_same(last, symptom) {
+            fail hemostat.store.Failure { message: "what was left (${hemostat.core.count(best.http.len(), "request")}) failed at first and passed on check ${n + 1}. The server probably keeps state between tries (use --reset-url or --reset-cmd), or the failure depends on timing (use --overlap, and raise --attempts)" }
+        }
+    }
+    Shrunk { trace: best, symptom, before: t.http.len(), tries: search.tries() + 1 + confirm, last }
+}
+
+pub fn name_of(s: Symptom) -> str {
+    if s.status == 0 { "${s.endpoint} got no answer" } else { "${s.endpoint} answered ${s.status}" }
+}
+
+priv fn fails_the_same(r: Replayed, s: Symptom) -> bool {
+    for e in r.live { if s.matches(e) { return true } }
+    false
+}

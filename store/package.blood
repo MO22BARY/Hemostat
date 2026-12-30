@@ -1,0 +1,11 @@
+/// `.trace` files on disk, for the command line and the viewer. The only package that knows the
+/// file format, and the only capability it gets is the file system.
+Package {
+    name: "hemostat_store"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "hemostat_core", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

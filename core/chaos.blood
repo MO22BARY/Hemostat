@@ -1,0 +1,63 @@
+/// Faults decided by a seed. Each request's fate depends only on the seed and that request's own
+/// `seq`, never on what ran before it, so removing requests while shrinking leaves the rest of the
+/// schedule exactly as it was.
+namespace hemostat.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChaosPlan {
+    pub seed: u64 = 0
+    /// Longest pause before a request, in milliseconds.
+    pub jitter_ms: u64 = 0
+    /// Chance in a million that a request is never sent.
+    pub drop_ppm: u64 = 0
+    /// Chance in a million that the client sees a 502 and sends the request again.
+    pub retry_ppm: u64 = 0
+    /// How many places a request may move from where it was recorded.
+    pub reorder: u64 = 0
+}
+
+/// What happens to one request.
+@derive(Copy, Eq, Show)
+pub struct Fate {
+    pub delay_ms: u64 = 0
+    pub dropped: bool = false
+    /// Sent a second time, as a client does after a gateway error hid the first answer.
+    pub retried: bool = false
+}
+
+/// SplitMix64 finaliser: a well-mixed word from one input word.
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let z = x + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// The draw request `seq` gets for decision number `lane`.
+priv fn draw(seed: u64, seq: u64, lane: u64) -> u64 { mix(mix(mix(seed) ^ seq) ^ lane) }
+
+pub fn ChaosPlan.fate(p: ChaosPlan, seq: u64) -> Fate {
+    Fate {
+        delay_ms: if p.jitter_ms == 0 { 0 } else { draw(p.seed, seq, 1) % (p.jitter_ms + 1) },
+        dropped: draw(p.seed, seq, 2) % 1_000_000 < p.drop_ppm,
+        retried: draw(p.seed, seq, 3) % 1_000_000 < p.retry_ppm,
+    }
+}
+
+/// The order to send `seqs` in. Each request gets the slot `seq + draw`, so two requests keep
+/// their relative order whichever others are present.
+pub fn ChaosPlan.order(p: ChaosPlan, seqs: Vec<u64>) -> Vec<u64> {
+    let slots: Vec<(u64, u64)> = []
+    for s in seqs {
+        let shift = if p.reorder == 0 { 0 } else { draw(p.seed, s, 4) % (p.reorder + 1) }
+        slots.push((s + shift, s))
+    }
+    slots.sort_by { a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1),
+            o => o,
+        }
+    }
+    [s.1 for s in slots]
+}

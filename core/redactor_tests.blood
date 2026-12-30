@@ -1,0 +1,93 @@
+namespace hemostat.core
+
+priv fn auto(s: str) -> str { std.text.from_utf8_lossy(redact(std.bytes.of_str(s), .Auto, [])) }
+priv fn form(s: str) -> str { std.text.from_utf8_lossy(redact(std.bytes.of_str(s), .Form, [])) }
+
+test "json strings under sensitive keys are masked and the document stays valid" {
+    assert auto(r#"{"user":"ada","password":"hunter2","n":1}"#) == r#"{"user":"ada","password":"[REDACTED]","n":1}"#
+    assert auto(r#"{ "accessToken" : "a\"b\\" , "k": 2 }"#) == r#"{ "accessToken" : "[REDACTED]" , "k": 2 }"#
+    assert auto(r#"{"db_password":"x","PASSWORD_HASH":"y"}"#) == r#"{"db_password":"[REDACTED]","PASSWORD_HASH":"[REDACTED]"}"#
+}
+
+test "json scalars and containers under sensitive keys are masked, null and booleans are kept" {
+    assert auto(r#"{"pin":1234,"otp":123456789,"a":1}"#) == r#"{"pin":"[REDACTED]","otp":"[REDACTED]","a":1}"#
+    assert auto(r#"{"token":null,"secret":true}"#) == r#"{"token":null,"secret":true}"#
+    assert auto(r#"{"credentials":{"u":"a","p":["}",{"x":1}]},"b":2}"#) == r#"{"credentials":"[REDACTED]","b":2}"#
+    let v = std.json.Value.parse(auto(r#"{"pin":1234,"secret":["a","b"],"token":null}"#))?
+    assert v.len() == 3
+}
+
+test "json nested in a json string is masked at its own quoting level" {
+    assert auto(r#"{"body":"{\"password\":\"hun\\\"ter\",\"a\":1}","z":0}"#) == r#"{"body":"{\"password\":\"[REDACTED]\",\"a\":1}","z":0}"#
+}
+
+test "known token shapes are masked wherever they appear" {
+    assert auto("key AKIAIOSFODNN7EXAMPLE end") == "key [REDACTED] end"
+    assert auto(r#"["ghp_abcDEF123","eyJhbGci.eyJzdWIi.sig-_x"]"#) == r#"["[REDACTED]","[REDACTED]"]"#
+    assert auto("Authorization: Bearer abc.def\nHost: x") == "Authorization: [REDACTED]\nHost: x"
+    assert auto("sent Bearer abc.def ok") == "sent Bearer [REDACTED] ok"
+    assert auto("risk-free task-force") == "risk-free task-force"
+}
+
+test "text, yaml, xml, multipart and url forms" {
+    assert auto("password: my long pass\nuser: ada") == "password: [REDACTED]\nuser: ada"
+    assert auto("password=a,b&user=ada") == "password=[REDACTED]&user=ada"
+    assert auto("<a><password>hunter2</password><b>1</b></a>") == "<a><password>[REDACTED]</password><b>1</b></a>"
+    assert !auto(r#"<token value="hunter2">hunter3</token>"#).contains("hunter")
+    assert auto("name=\"password\"\r\n\r\nhunter2\r\n--b") == "name=\"password\"\r\n\r\n[REDACTED]\r\n--b"
+    assert auto("postgres://ada:hunter2@db:5432/x") == "postgres://ada:[REDACTED]@db:5432/x"
+    assert auto("https://example.com/a?b=1") == "https://example.com/a?b=1"
+    assert auto("next=%2Fcb%3Ftoken%3Dhunter2&x=1") == "next=%2Fcb%3Ftoken[REDACTED]&x=1"
+}
+
+test "ordinary fields survive untouched" {
+    let plain = r#"{"max_tokens":5,"token_count":7,"passenger":"Bo","id":"a-b_c","u":"https://x.io/p"}"#
+    assert auto(plain) == plain
+}
+
+test "form pairs decode their keys" {
+    assert form("user%5Bpassword%5D=a%20b;c&x=1") == "user%5Bpassword%5D=[REDACTED]&x=1"
+    assert form("a=1&api_key=zzz") == "a=1&api_key=[REDACTED]"
+    assert form("a=ghp_zzz&b=2") == "a=[REDACTED]&b=2"
+    assert redact_target("/cb?code=1&access_token=zz", []) == "/cb?code=1&access_token=[REDACTED]"
+}
+
+priv fn masked(name: str, value: str) -> str {
+    redact_header(Header { name: name.clone(), value: value.clone() }, ["x-tenant"]).value
+}
+
+test "headers" {
+    assert masked("Authorization", "Bearer abc") == "Bearer [REDACTED]"
+    assert masked("authorization", "abc") == "[REDACTED]"
+    assert masked("Cookie", "sid=1; theme=dark") == "sid=[REDACTED]; theme=[REDACTED]"
+    assert masked("Set-Cookie", "sid=1; Path=/; HttpOnly") == "sid=[REDACTED]; Path=/; HttpOnly"
+    assert masked("X-Api-Key", "k") == "[REDACTED]"
+    assert masked("X-Tenant", "k") == "[REDACTED]"
+    assert masked("Content-Type", "application/json; charset=utf-8") == "application/json; charset=utf-8"
+}
+
+test "a very long word cannot push its sensitive ending out of view" {
+    let s = ""
+    for _ in 0..1000u64 { s.push("a") }
+    let doc = "\"${s}_password\":\"hunter2\""
+    assert !auto(doc).contains("hunter")
+}
+
+test "an unbalanced document redacts to its end" {
+    assert auto(r#"{"password":"hunter2"#) == r#"{"password":"[REDACTED]"#
+    assert auto(r#"{"secret":{"a":"hunter2"#) == r#"{"secret":"[REDACTED]""#
+    assert auto(r#"{"pin":12"#) == r#"{"pin":"[REDACTED]""#
+}
+
+test "the length shortcuts agree with the tables" {
+    let shortest: u64 = 99
+    let longest: u64 = 0
+    for p in TOKEN_PREFIXES {
+        shortest = std.num.min(shortest, p.len())
+        longest = std.num.max(longest, p.len())
+    }
+    assert shortest == PREFIX_MIN && longest == PREFIX_MAX
+    for k in KEY_CONTAINS { assert k.len() >= 6 }
+    for k in KEY_ENDS { assert k.len() >= KEY_MIN }
+    for k in KEY_IS { assert k.len() >= KEY_MIN }
+}

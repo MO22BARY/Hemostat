@@ -1,0 +1,261 @@
+namespace hemostat.cli
+
+/// A shop in memory with an ordering bug: paying for a deleted cart breaks it.
+priv struct Shop { next: u64, carts: Map<str, bool>, calls: u64 }
+
+priv fn new_shop(first_id: u64) -> Shop { Shop { next: first_id, carts: Map.new(), calls: 0 } }
+
+priv fn reply(status: u64, body: str) -> Answer {
+    Answer { http: hemostat.core.HttpEvent { seq: 0, method: "", path: "", status, res_body: std.bytes.of_str(body), duration_us: 100 }, sql: [] }
+}
+
+priv fn serve(mut s: Shop, e: hemostat.core.HttpEvent) -> Answer {
+    s.calls += 1
+    let parts = e.path.split("/")
+    if e.method == "POST" && e.path == "/carts" {
+        let id = "cart-${s.next}"
+        s.next += 1
+        s.carts.insert(id.clone(), true)
+        return reply(201, "{\"id\":\"$id\"}")
+    }
+    if e.method == "DELETE" && s.carts.contains(parts[2]) {
+        s.carts.insert(parts[2].clone(), false)
+        return reply(204, "")
+    }
+    if parts.len() == 4 && s.carts.lookup(parts[2]) is .Some(alive) { return if alive { reply(200, "{\"paid\":true}") } else { reply(500, "oops") } }
+    if e.path == "/ping" { reply(200, "{\"ok\":true}") } else { reply(404, "") }
+}
+
+priv fn request(seq: u64, method: str, path: str) -> hemostat.core.HttpEvent {
+    hemostat.core.HttpEvent { seq, method: method.clone(), path: path.clone() }
+}
+
+/// 60 calls recorded from a shop whose ids start at 100000, with the bug hit at request 50.
+priv fn recorded_shop() -> hemostat.core.Trace {
+    let t = hemostat.core.Trace { session: hemostat.core.Session { redacted_verified: true } }
+    let shop = new_shop(100_000)
+    for seq in 1..61 {
+        let e = request(seq, "GET", "/ping")
+        if seq % 7 == 0 { e = request(seq, "POST", "/carts") }
+        if seq == 40 { e = request(seq, "DELETE", "/carts/cart-100002") }
+        if seq == 50 { e = request(seq, "POST", "/carts/cart-100002/pay") }
+        let a = serve(mut shop, e)
+        e.status = a.http.status
+        e.res_body = a.http.res_body.clone()
+        e.duration_us = 100
+        t.http.push(move e)
+    }
+    t
+}
+
+test "a replay follows the ids the live server hands out" {
+    provide { std.sys.Clock.Test } {
+        let t = recorded_shop()
+        let shop = new_shop(700_000)
+        let r = send_trace<hemostat.store.Failure>(t, .None, { e => serve(mut shop, e) }, { _ => false })
+        assert r.live.len() == 60 && shop.calls == 60
+        let found = compare(t, r, hemostat.core.DiffOptions { ignore_fields: ["id"] }, true)
+        assert found.is_empty()
+        assert t.http[49].status == 500
+        let strict = compare(t, r, hemostat.core.DiffOptions {}, true)
+        assert strict.len() == 8 && strict[0].path == "$.id"
+    }
+}
+
+test "sixty requests shrink to the three that matter" {
+    provide { std.sys.Clock.Test } {
+        let t = recorded_shop()
+        let runs: u64 = 0
+        let r = shrink_trace<hemostat.store.Failure>(t, 500, 2, { part, symptom =>
+            runs += 1
+            let shop = new_shop(700_000 + runs * 1000)
+            send_trace<hemostat.store.Failure>(part, .None, { e => serve(mut shop, e) }, { e => symptom.matches(e) })
+        }, { _ => })?
+        assert [e.seq for e in r.trace.http] == [21, 40, 50]
+        assert r.symptom == Symptom { status: 500, endpoint: "POST /carts/cart-100002/pay" }
+        assert r.tries == runs
+    }
+}
+
+test "a failure that needs leftover state is not reported as minimal" {
+    provide { std.sys.Clock.Test } {
+        let t = recorded_shop()
+        let runs: u64 = 0
+        let r = try shrink_trace<hemostat.store.Failure>(t, 500, 2, { part, symptom =>
+            runs += 1
+            // Breaks on the first two runs only, whatever is sent.
+            let n = runs
+            send_trace<hemostat.store.Failure>(part, .None, { _ => reply(if n <= 2 { 500 } else { 200 }, "") }, { e => symptom.matches(e) })
+        }, { _ => })
+        assert r is .Err(e) && e.message.contains("--reset-url")
+        let calm = try shrink_trace<hemostat.store.Failure>(t, 503, 1, { part, _ => send_trace<hemostat.store.Failure>(part, .None, { _ => reply(200, "") }, { _ => false }) }, { _ => })
+        assert calm is .Err(e) && e.message.contains("nothing to shrink")
+    }
+}
+
+test "a chaos plan loses and repeats the same requests every time" {
+    provide { std.sys.Clock.Test } {
+        let t = recorded_shop()
+        let plan = hemostat.core.ChaosPlan { seed: 9, drop_ppm: 200_000, retry_ppm: 200_000, reorder: 3, jitter_ms: 5 }
+        let runs: Vec<Vec<u64>> = []
+        for _ in 0..2 {
+            let shop = new_shop(700_000)
+            let r = send_trace<hemostat.store.Failure>(t, .Some(plan), { e => serve(mut shop, e) }, { _ => false })
+            assert r.dropped > 0 && r.live.len() > 60 - r.dropped
+            runs.push([e.seq for e in r.live])
+        }
+        assert runs[0] == runs[1]
+    }
+}
+
+test "only a server that breaks counts as a chaos failure" {
+    let at = hemostat.core.Finding { kind: .Status, endpoint: "GET /", before: "200", after: "404" }
+    let all: Vec<hemostat.core.Finding> = [at.clone(), hemostat.core.Finding { after: "503", ..at.clone() }, hemostat.core.Finding { before: "500", after: "502", ..at.clone() },
+        hemostat.core.Finding { kind: .NoResponse, after: "", ..at.clone() }, hemostat.core.Finding { kind: .JsonAdded, after: "5", ..at.clone() }]
+    let kept = breakages(all)
+    assert kept.len() == 2 && kept[0].after == "503" && kept[1].kind is .NoResponse
+}
+
+test "statements are credited to the request that ran them" {
+    provide { std.sys.Clock.Test } {
+        let t = hemostat.core.Trace { session: hemostat.core.Session {}, http: [request(1, "GET", "/a"), request(2, "GET", "/b")] }
+        for i in 0..2 { t.http[i].status = 200 }
+        t.sql = [hemostat.core.SqlEvent { seq: 1, parent: .Some(2), query: "SELECT ?" }]
+        let r = send_trace<hemostat.store.Failure>(t, .None, { e =>
+            let a = reply(200, "")
+            a.http.start_us = if e.path == "/a" { 100 } else { 200 }
+            if e.path == "/b" {
+                // One late statement of /a, then four of /b.
+                a.sql.push(hemostat.core.SqlEvent { seq: 1, query: "UPDATE t", start_us: 150 })
+                for i in 0..4 { a.sql.push(hemostat.core.SqlEvent { seq: 2 + i, query: "SELECT ?", start_us: 210 + i }) }
+            }
+            a
+        }, { _ => false })
+        assert r.sql[0].parent == .Some(1) && r.sql[4].parent == .Some(2)
+        let found = compare(t, r, hemostat.core.DiffOptions {}, false)
+        assert found.len() == 1 && found[0].kind is .NPlusOne && found[0].after == "4"
+        let text = report_text(build_report(t, r, move found, "run", "a.trace", "http://b", .None))
+        assert text.contains("query now runs 4 times (was 1): SELECT ?  (#2)") && text.contains("1 difference in 1 request")
+    }
+}
+
+test "command lines" {
+    let c = cli.parse<Cli>(["replay", "s.trace", "--target", "http://x:1", "--ignore-fields", "a,b", "--json"])?
+    assert c is .Replay(a) && a.ignore_fields == ["a", "b"] && a.report.json && a.report.out is .None && a.max_latency_ratio == 1.25
+    let d = cli.parse<Cli>(["chaos", "s.trace", "--target", "http://x:1", "--seed", "42", "--jitter-ms", "50", "--drop-rate", "0.02"])?
+    let want = hemostat.core.ChaosPlan { seed: 42, jitter_ms: 50, drop_ppm: 20_000 }
+    assert d is .Chaos(b) && (try b.plan.plan()).ok() == .Some(.Some(want))
+    assert (try PlanArgs { seed: .Some(1), jitter_ms: 0, drop_rate: 0.0, retry_rate: 0.0, reorder: 0 }.plan()).is_err()
+    assert (try PlanArgs { seed: .None, jitter_ms: 0, drop_rate: 1.5, retry_rate: 0.0, reorder: 0 }.plan()).is_err()
+    assert (try cli.parse<Cli>(["record", "--target", "http://x:1", "--pg-listen", ":5433"])).is_err()
+}
+
+test "addresses" {
+    provide { std.sys.Dns.Live } {
+        assert parse_target("http://127.0.0.1:3001/")?.addr.text() == "127.0.0.1:3001"
+        assert parse_target("http://127.0.0.1")?.addr.port() == 80
+        assert parse_listen(":8080")?.text() == "127.0.0.1:8080"
+        assert parse_listen("0.0.0.0:8080")?.text() == "0.0.0.0:8080"
+        for bad in ["https://x", "http://", "http://h:1/path", "http://h:99999"] { assert (try parse_target(bad)).is_err() }
+        for bad in [":x", "127.0.0.1", ":70000"] { assert (try parse_listen(bad)).is_err() }
+        assert split_url("http://h:1/a/b") == ("http://h:1", "/a/b") && split_url("http://h:1") == ("http://h:1", "/")
+    }
+}
+
+priv fn rpc(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n" }
+
+test "agents list traces over stdio and are told what they got wrong" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Process.Test } {
+        let t = hemostat.core.Trace { session: hemostat.core.Session {}, http: [request(1, "GET", "/a"), request(2, "GET", "/b"), request(3, "GET", "/c")] }
+        t.http[2].status = 503
+        t.sql = [hemostat.core.SqlEvent { seq: 1, query: "BEGIN" }, hemostat.core.SqlEvent { seq: 2, query: "COMMIT" }]
+        std.sys.Fs.make_dir_all("/work")?
+        hemostat.store.save_trace("/work/a.trace", t, false)?
+        std.sys.Fs.write("/work/b.trace", [1, 2, 3])?
+        std.sys.Stdio.Capture.feed_text(rpc(1, "initialize", r#"{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}"#))
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        std.sys.Stdio.Capture.feed_text(rpc(2, "tools/list", "{}"))
+        std.sys.Stdio.Capture.feed_text(rpc(3, "tools/call", r#"{"name":"list_traces","arguments":{"directory":"/work"}}"#))
+        std.sys.Stdio.Capture.feed_text(rpc(4, "tools/call", r#"{"name":"inspect_diff","arguments":{"run_id":"nope","seq_id":1}}"#))
+        std.sys.Stdio.Capture.feed_text(rpc(5, "tools/call", r#"{"name":"replay_trace","arguments":{"trace_path":"/none","target_url":"http://127.0.0.1:1"}}"#))
+        serve_mcp()?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 5
+        for tool in ["list_traces", "replay_trace", "shrink_failure", "inspect_diff"] { assert lines[1].contains("\"$tool\"") }
+        assert lines[2].contains("/work/a.trace: 3 requests, 2 statements, 1 answered 5xx") && lines[2].contains("/work/b.trace: not a trace")
+        assert lines[3].contains("\"isError\":true") && lines[3].contains("no run nope")
+        assert lines[4].contains("\"isError\":true") && lines[4].contains("/none does not exist")
+    }
+}
+
+test "one request of a run is shown from both sides" {
+    provide { std.sys.Clock.Test } {
+        let t = recorded_shop()
+        t.sql = [hemostat.core.SqlEvent { seq: 1, parent: .Some(50), query: "SELECT ?" }]
+        let r = send_trace<hemostat.store.Failure>(t, .None, { e => reply(if e.path == "/ping" { 200 } else { 418 }, "{}") }, { _ => false })
+        let findings = compare(t, r, hemostat.core.DiffOptions {}, false)
+        let run = Run { id: "x", trace: t, replayed: r, findings: move findings }
+        let text = inspect(run, 50)?
+        for want in ["#50 POST /carts/cart-100002/pay", "500 in 100 us", "oops", "SELECT ?", "418 in 100 us", "status 500 -> 418"] { assert text.contains(want) }
+        assert (try inspect(run, 999)).is_err()
+    }
+}
+
+/// Answers after `took` microseconds of virtual time, and notes how the requests met.
+priv struct SlowWire { now: u64, next: u64, busy: Vec<(u64, u64, str)>, log: Vec<str> }
+
+priv fn slow_wire(mut w: SlowWire, ask: Wire, took: u64) -> Landed needs { std.sys.Clock.TestControl } {
+    match ask {
+        .Launch(e) => {
+            w.next += 1
+            w.log.push("+${e.path}")
+            w.busy.push((w.next, w.now + took, e.path.clone()))
+            Landed { ticket: w.next }
+        }
+        .Land { wait_us } => {
+            let until = w.now + wait_us
+            for b in w.busy { until = std.num.min(until, b.1) }
+            std.sys.Clock.Test.advance(std.time.Duration { ns: (until - w.now).to_i64() * 1000 })
+            w.now = until
+            let http: Vec<hemostat.core.HttpEvent> = []
+            let sql: Vec<hemostat.core.SqlEvent> = []
+            for b in w.busy {
+                if b.1 > until { continue }
+                w.log.push("-${b.2}")
+                http.push(hemostat.core.HttpEvent { seq: b.0, method: "", path: "", status: if b.2 == "/c" { 500 } else { 200 } })
+                sql.push(hemostat.core.SqlEvent { seq: 1, parent: .Some(b.0), query: "SELECT ?" })
+            }
+            w.busy.retain { b => b.1 > until }
+            Landed { http, sql }
+        }
+    }
+}
+
+priv fn timed(seq: u64, path: str, start_us: u64, duration_us: u64) -> hemostat.core.HttpEvent {
+    hemostat.core.HttpEvent { start_us, duration_us, ..request(seq, "GET", path) }
+}
+
+test "requests that overlapped overlap again and the others wait" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 0 })
+        // b begins while a runs; c begins as both have ended; d overlaps c.
+        let t = hemostat.core.Trace { session: hemostat.core.Session {}, http: [
+            timed(3, "/a", 100, 900), timed(5, "/b", 400, 600), timed(8, "/c", 1000, 50), timed(9, "/d", 1020, 50), timed(11, "/e", 5000, 10),
+        ] }
+        let w = SlowWire { now: 0, next: 40, busy: [], log: [] }
+        let r = send_overlapping<hemostat.store.Failure>(t, { ask => slow_wire(mut w, ask, 2000) }, { _ => false })
+        assert w.log == ["+/a", "+/b", "-/a", "-/b", "+/c", "+/d", "-/c", "-/d", "+/e", "-/e"]
+        assert [e.seq for e in r.live] == [3, 5, 8, 9, 11] && r.live[2].path == "/c"
+        assert [q.parent for q in r.sql] == [.Some(3), .Some(5), .Some(8), .Some(9), .Some(11)]
+        // Found: nothing new leaves, but what is on the wire still comes back.
+        let again = SlowWire { now: 0, next: 40, busy: [], log: [] }
+        let s = send_overlapping<hemostat.store.Failure>(t, { ask => slow_wire(mut again, ask, 2000) }, { e => e.status == 500 })
+        assert [e.seq for e in s.live] == [3, 5, 8, 9]
+    }
+}
+
+test "overlap and chaos do not mix, and a race gets several attempts" {
+    assert pace(true, .None)? is .Overlapping && pace(false, .None)? is .InTurn { chaos: .None }
+    assert (try pace(true, .Some(hemostat.core.ChaosPlan { seed: 1, reorder: 2 }))) is .Err(_)
+    assert attempts(false, .None) == 1 && attempts(true, .None) == 10 && attempts(true, .Some(0)) == 1
+}

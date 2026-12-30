@@ -1,0 +1,105 @@
+namespace hemostat.gui
+
+priv fn exchange(seq: u64, path: str, status: u64, body: str) -> hemostat.core.HttpEvent {
+    hemostat.core.HttpEvent { seq, method: "GET", path: path.clone(), status, start_us: seq * 1000, duration_us: 500, res_body: std.bytes.of_str(body) }
+}
+
+priv fn finding(kind: hemostat.core.DiffKind, seq: u64, path: str, before: str, after: str) -> hemostat.core.Finding {
+    hemostat.core.Finding { kind, seq: .Some(seq), endpoint: "GET /", path: path.clone(), before: before.clone(), after: after.clone() }
+}
+
+/// 1000 requests; numbers 10 and 20 changed and 30 failed in the recording.
+priv fn sample() -> Viewer {
+    let t = hemostat.core.Trace { session: hemostat.core.Session {} }
+    for i in 1..1001 { t.http.push(exchange(i, "/items/$i", if i == 30 { 500 } else { 200 }, r#"{"id":1,"name":"a","tags":["x","y"],"old":{"deep":1}}"#)) }
+    t.sql.push(hemostat.core.SqlEvent { seq: 1, parent: .Some(10), query: "SELECT ? FROM t", duration_us: 1500, rows_affected: 1 })
+    let report = hemostat.core.Report {
+        run: .Run { version: 1, run_id: "r", trace: "t", target: "u", requests: 1000, chaos: .None },
+        findings: [
+            finding(.JsonChanged, 10, "$.name", "\"a\"", "\"b\""), finding(.JsonRemoved, 10, "$.old", "{\"deep\":1}", ""),
+            finding(.JsonAdded, 10, "$.new", "", "true"), finding(.JsonAdded, 10, "$.tags[2]", "", "\"z\""), finding(.Status, 20, "", "200", "503"),
+        ],
+        summary: .Summary { findings: 5, requests_changed: 2, skipped: 0, dropped: 0, sql_before: 1, sql_after: 1, p50_before_us: 1, p50_after_us: 1, p95_before_us: 1, p95_after_us: 1 },
+    }
+    Viewer.new(move t, .Some(report), "sample.trace")
+}
+
+test "a report opens on what changed, side by side" {
+    let s = sample()
+    assert s.filter == .Changed && s.shown == [9, 19] && s.picked == .Some(9)
+    assert summary(s) == "1000 requests, 2 changed"
+    let sides: Vec<str> = []
+    for d in s.detail { if d is .Pair { left, right, tone } && tone != .Same { sides.push("$left|$right") } }
+    assert sides == [
+        "  \"name\": \"a\"|  \"name\": \"b\"",
+        "|    \"z\"",
+        "  \"old\": {|", "    \"deep\": 1|", "  }|",
+        "|  \"new\": true",
+    ]
+    let _ = s.apply(.Pick(19))
+    assert s.detail[1] == .Pair { left: "200", right: "503", tone: .Changed }
+}
+
+test "filters, search and the arrow keys agree on what is picked" {
+    let s = sample()
+    let _ = s.apply(.Show(.Failed))
+    assert s.shown == [29] && s.picked == .Some(29)
+    let _ = s.apply(.Show(.All))
+    assert s.shown.len() == 1000 && s.picked == .Some(29)
+    let _ = s.apply(.Step { down: true, by: 20 })
+    assert s.picked == .Some(49)
+    let _ = s.apply(.Step { down: false, by: 5000 })
+    assert s.picked == .Some(0)
+    let _ = s.apply(.Find("ITEMS/77"))
+    assert s.shown.len() == 11 && s.picked == .Some(76)
+    let _ = s.apply(.Find("nothing like it"))
+    assert s.shown.is_empty() && s.picked is .None && !s.apply(.Step { down: true, by: 1 })
+    assert s.apply(.Quit)
+}
+
+test "a window over a thousand requests draws only the rows that fit, and clicks pick them" {
+    let s = sample()
+    let _ = s.apply(.Show(.All))
+    let w = ui.Scene.open<Msg>(1024, 1360.0, 820.0)
+    w.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let list = ui.key("root").child("panes").child("left").child("requests")
+    assert w.rect_of(list.index(0)) is .Some(_)
+    assert w.rect_of(list.index(30)) is .Some(_)
+    assert w.rect_of(list.index(200)) is .None
+    let .Some(third) = w.rect_of(list.index(2)) else { assert false; return }
+    w.input_with(mut s, .Down { x: third.x + 100.0, y: third.y + 10.0 }, draw, on)
+    w.input_with(mut s, .Up { x: third.x + 100.0, y: third.y + 10.0 }, draw, on)
+    assert s.picked == .Some(2)
+    w.input_with(mut s, .Wheel { x: third.x + 100.0, y: third.y + 10.0, dy: 2400.0 }, draw, on)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.rect_of(list.index(110)) is .Some(_) && w.rect_of(list.index(0)) is .None
+}
+
+test "the same program runs without a window server" {
+    let shell = ui.FakeShell {}
+    let s = sample()
+    let w = ui.Scene.open<Msg>(1024, 900.0, 500.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .Step { down: true, by: 1 }, draw, on)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.picked == .Some(19) && shell.presented == 2
+}
+
+test "text is cut to its cell by characters, not bytes" {
+    assert cut("short", 100.0) == "short"
+    assert cut("0123456789", CHAR * 5.0) == "0123…"
+    assert cut("مرحبا بالعالم", CHAR * 6.0) == "مرحبا…"
+}
+
+test "damaged reports are refused" {
+    provide { std.sys.MemFs } {
+        let t = hemostat.core.Trace { session: hemostat.core.Session {}, http: [exchange(1, "/", 200, "{}")] }
+        hemostat.store.save_trace("/a.trace", t, false)?
+        std.sys.Fs.write("/cut.jsonl", std.bytes.of_str("{\"run\":1}\n"))?
+        assert open("/a.trace", .None)?.rows.len() == 1
+        assert (try open("/a.trace", .Some("/cut.jsonl"))).is_err()
+        assert (try open("/a.trace", .Some("/none"))).is_err()
+    }
+}

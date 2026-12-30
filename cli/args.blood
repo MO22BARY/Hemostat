@@ -1,0 +1,185 @@
+namespace hemostat.cli
+
+/// Record API traffic, replay it against another build, and shrink failures to a few requests.
+@derive(cli.Command)
+@cli.Command(
+    name: "hemostat",
+    version: "0.1.0",
+    after_help: "Exit codes: 0 identical, 1 differences or a failure found, 2 the run itself failed.",
+)
+pub enum Cli {
+    /// Proxy live traffic and write it to a trace
+    Record(RecordArgs)
+    /// Send a trace to another build and report what changed
+    Replay(ReplayArgs)
+    /// Replay with seeded delays, lost, repeated and reordered requests
+    Chaos(ChaosArgs)
+    /// Find the fewest requests that still cause a failure
+    Shrink(ShrinkArgs)
+    /// Serve the same operations to AI agents over stdio (MCP)
+    Mcp
+    /// Open the desktop viewer
+    Ui(UiArgs)
+}
+
+@derive(cli.Command)
+pub struct RecordArgs {
+    @cli.Command(value_name: "ADDR", default: ":8080", help: "Where clients connect; `:8080` is this machine only, `0.0.0.0:8080` everyone")
+    listen: str,
+    @cli.Command(value_name: "URL", help: "The server to forward to, such as http://127.0.0.1:3000")
+    target: str,
+    db: DatabaseArgs,
+    @cli.Command(value_name: "FILE", default: "session.trace", help: "The trace to write")
+    out: str,
+    @cli.Command(value_name: "NAMES", delimiter: ",", help: "Extra field and header names to mask")
+    redact_keys: Vec<str>,
+    @cli.Command(help: "Store secrets as they are; the trace is marked as unredacted")
+    no_redact: bool,
+    @cli.Command(value_name: "BYTES", default: "8388608", help: "Longest body to keep per message")
+    max_body: u64,
+    @cli.Command(help: "Replace the trace if it exists")
+    force: bool,
+}
+
+/// Where the server's database traffic passes, so that its statements can be read.
+@derive(cli.Command)
+pub struct DatabaseArgs {
+    @cli.Command(value_name: "ADDR", require: "pg_target", help: "Where the server connects for PostgreSQL")
+    pg_listen: Option<str>,
+    @cli.Command(value_name: "ADDR", require: "pg_listen", help: "The real PostgreSQL, such as 127.0.0.1:5432")
+    pg_target: Option<str>,
+    @cli.Command(value_name: "ADDR", require: "redis_target", help: "Where the server connects for Redis")
+    redis_listen: Option<str>,
+    @cli.Command(value_name: "ADDR", require: "redis_listen", help: "The real Redis, such as 127.0.0.1:6379")
+    redis_target: Option<str>,
+    @cli.Command(value_name: "ADDR", help: "Where the server reports its SQLite statements, one JSON object per line")
+    sqlite_listen: Option<str>,
+}
+
+/// Options shared by every command that sends a trace.
+@derive(cli.Command)
+pub struct SendArgs {
+    @cli.Command(value_name: "URL", help: "The build under test, such as http://127.0.0.1:3001")
+    target: str,
+    @cli.Command(value_name: "HEADER", help: "Send `Name: value` with every request, replacing the recorded one")
+    header: Vec<str>,
+    @cli.Command(value_name: "MS", default: "30000", help: "How long to wait for one answer")
+    timeout_ms: u64,
+    db: DatabaseArgs,
+}
+
+/// Where the report goes.
+@derive(cli.Command)
+pub struct ReportArgs {
+    @cli.Command(value_name: "FILE", help: "Write the report as JSON lines")
+    out: Option<str>,
+    @cli.Command(help: "Print the report as JSON lines")
+    json: bool,
+}
+
+@derive(cli.Command)
+pub struct ReplayArgs {
+    @cli.Command(positional: true, value_name: "TRACE", help: "A trace from `hemostat record`")
+    trace: str,
+    send: SendArgs,
+    report: ReportArgs,
+    @cli.Command(help: "Send requests at the same time where the recorded ones overlapped")
+    overlap: bool,
+    @cli.Command(value_name: "NAMES", delimiter: ",", help: "Field names or paths (`$.meta.id`) to leave out of the comparison")
+    ignore_fields: Vec<str>,
+    @cli.Command(value_name: "RATIO", default: "1.25", help: "Slowest accepted p50 and p95 per endpoint, as a multiple of the recording")
+    max_latency_ratio: f64,
+    @cli.Command(help: "Leave latency out of the comparison")
+    no_latency: bool,
+}
+
+/// The faults to inject.
+@derive(cli.Command, Copy)
+pub struct PlanArgs {
+    @cli.Command(value_name: "N", help: "Picks the faults; the same seed always gives the same ones")
+    seed: Option<u64>,
+    @cli.Command(value_name: "MS", default: "0", help: "Longest pause before a request")
+    jitter_ms: u64,
+    @cli.Command(value_name: "P", default: "0", help: "Share of requests that are lost, 0 to 1")
+    drop_rate: f64,
+    @cli.Command(value_name: "P", default: "0", help: "Share of requests sent twice, as after a 502")
+    retry_rate: f64,
+    @cli.Command(value_name: "N", default: "0", help: "How many places a request may move")
+    reorder: u64,
+}
+
+@derive(cli.Command)
+pub struct ChaosArgs {
+    @cli.Command(positional: true, value_name: "TRACE", help: "A trace from `hemostat record`")
+    trace: str,
+    send: SendArgs,
+    plan: PlanArgs,
+    report: ReportArgs,
+    @cli.Command(value_name: "FILE", help: "Also save the trace together with these faults, ready for `shrink`")
+    save: Option<str>,
+    @cli.Command(help: "Replace the saved trace if it exists")
+    force: bool,
+}
+
+@derive(cli.Command)
+pub struct ShrinkArgs {
+    @cli.Command(positional: true, value_name: "TRACE", help: "A trace that makes the target fail")
+    trace: str,
+    send: SendArgs,
+    plan: PlanArgs,
+    @cli.Command(help: "Send requests at the same time where the recorded ones overlapped")
+    overlap: bool,
+    @cli.Command(value_name: "N", help: "How often to send a sequence before it counts as passing (default 1, or 10 with --overlap)")
+    attempts: Option<u64>,
+    @cli.Command(value_name: "CODE", default: "500", help: "The status that counts as the failure; 0 means no answer")
+    match_status: u64,
+    @cli.Command(value_name: "FILE", default: "minimal_repro.trace", help: "Where to write the short trace")
+    out: str,
+    @cli.Command(value_name: "URL", help: "POST here before every try, to put the server back to its first state")
+    reset_url: Option<str>,
+    @cli.Command(value_name: "CMD", help: "Run this shell command before every try, for example to restart the server")
+    reset_cmd: Option<str>,
+    @cli.Command(value_name: "N", default: "3", help: "How often the result must fail before it is believed")
+    confirm: u64,
+    @cli.Command(help: "Print the result as one JSON line")
+    json: bool,
+    @cli.Command(help: "Replace the short trace if it exists")
+    force: bool,
+}
+
+@derive(cli.Command)
+pub struct UiArgs {
+    @cli.Command(positional: true, value_name: "TRACE", help: "The trace to show")
+    trace: str,
+    @cli.Command(positional: true, value_name: "REPORT", help: "A report from `hemostat replay --out`")
+    report: Option<str>,
+}
+
+/// The faults asked for, or `None` when no option asked for any.
+pub fn PlanArgs.plan(p: PlanArgs) -> Option<hemostat.core.ChaosPlan> fails { hemostat.store.Failure } {
+    let plan = hemostat.core.ChaosPlan {
+        seed: p.seed ?? 0, jitter_ms: p.jitter_ms, drop_ppm: ppm("--drop-rate", p.drop_rate)?,
+        retry_ppm: ppm("--retry-rate", p.retry_rate)?, reorder: p.reorder,
+    }
+    if plan == (hemostat.core.ChaosPlan { seed: plan.seed }) {
+        if p.seed is .Some(_) { fail hemostat.store.Failure { message: "--seed needs a fault to pick: --jitter-ms, --drop-rate, --retry-rate or --reorder" } }
+        return .None
+    }
+    .Some(plan)
+}
+
+priv fn ppm(flag: str, p: f64) -> u64 fails { hemostat.store.Failure } {
+    if !(p >= 0.0 && p <= 1.0) { fail hemostat.store.Failure { message: "$flag must be between 0 and 1" } }
+    (p * 1_000_000.0).to_u64()
+}
+
+/// `Name: value` pairs from the command line.
+pub fn parse_headers(lines: Vec<str>) -> Vec<hemostat.core.Header> fails { hemostat.store.Failure } {
+    let out: Vec<hemostat.core.Header> = []
+    for l in lines {
+        let at = l.find(":") ?? 0
+        if at == 0 { fail hemostat.store.Failure { message: "--header wants `Name: value`, got `$l`" } }
+        out.push(hemostat.core.Header { name: l[0..at].trim().clone(), value: l[at + 1..].trim().clone() })
+    }
+    out
+}

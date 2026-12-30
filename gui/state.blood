@@ -1,0 +1,314 @@
+/// What the viewer shows and how it reacts. Pure: every value here is computed from the trace, the
+/// report and the messages, so tests drive it without a window.
+namespace hemostat.gui
+
+/// Height of every row in both lists, in points.
+pub const ROW: f32 = 24.0
+
+@derive(Copy, Eq, Show)
+pub enum Filter { All, Changed, Failed }
+
+@derive(Eq)
+pub enum Msg {
+    Pick(u64)
+    Step { down: bool, by: u64 }
+    Show(Filter)
+    Find(str)
+    /// The request list, or the detail pane, was scrolled; `view` is its height in points.
+    ScrollList { dy: f32, view: f32 }
+    ScrollDetail { dy: f32, view: f32 }
+    Quit
+}
+
+/// One request in the list.
+pub struct RequestRow {
+    /// Its index in the trace.
+    pub at: u64
+    pub seq: u64
+    pub method: str
+    pub path: str
+    pub status: u64
+    pub findings: u64
+    pub sql: u64
+    /// Where its bar lies on the timeline, from 0 to 1.
+    pub from: f32
+    pub to: f32
+    pub duration_us: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Same, Before, After, Changed, Quiet }
+
+/// One line of the detail pane.
+@derive(Eq, Show)
+pub enum DetailRow {
+    Heading { text: str }
+    /// Recorded on the left, live on the right.
+    Pair { left: str, right: str, tone: Tone }
+    Line { text: str, tone: Tone }
+}
+
+pub struct Viewer {
+    pub trace: hemostat.core.Trace
+    pub findings: Vec<hemostat.core.Finding>
+    /// Whether a report was given: without one there is nothing to compare with.
+    pub compared: bool
+    pub title: str
+    pub rows: Vec<RequestRow>
+    /// Indices into `rows` that pass the filter.
+    pub shown: Vec<u64> = []
+    pub picked: Option<u64> = .None
+    pub filter: Filter = .All
+    pub query: str = ""
+    pub detail: Vec<DetailRow> = []
+    pub list: ui.VList
+    pub detail_list: ui.VList
+}
+
+/// Heights both panes start with; the first scroll event brings the real ones.
+const FIRST_VIEW: f32 = 600.0
+
+pub fn Viewer.new(move trace: hemostat.core.Trace, report: Option<hemostat.core.Report>, title: str) -> Viewer {
+    let findings: Vec<hemostat.core.Finding> = if report is .Some(r) { r.findings.clone() } else { [] }
+    let per_request: Map<u64, u64> = Map.new()
+    for f in findings { if f.seq is .Some(s) { per_request.insert(s, (per_request.lookup(s) ?? 0) + 1) } }
+    let statements: Map<u64, u64> = Map.new()
+    for q in trace.sql { if q.parent is .Some(p) { statements.insert(p, (statements.lookup(p) ?? 0) + 1) } }
+    let first = std.u64.MAX
+    let last: u64 = 0
+    for e in trace.http {
+        first = std.num.min(first, e.start_us)
+        last = std.num.max(last, e.start_us + e.duration_us)
+    }
+    let span = if last > first { (last - first).to_f32() } else { 1.0 }
+    let rows: Vec<RequestRow> = []
+    for i in 0..trace.http.len() {
+        let e = trace.http[i]
+        rows.push(RequestRow {
+            at: i, seq: e.seq, method: e.method.clone(), path: e.path.clone(), status: e.status,
+            findings: per_request.lookup(e.seq) ?? 0, sql: statements.lookup(e.seq) ?? 0,
+            from: (e.start_us - first).to_f32() / span, to: (e.start_us - first + e.duration_us).to_f32() / span,
+            duration_us: e.duration_us,
+        })
+    }
+    let v = Viewer {
+        trace: move trace, findings: move findings, compared: report is .Some(_), title: title.clone(), rows: move rows,
+        list: rows_of(0, FIRST_VIEW), detail_list: rows_of(0, FIRST_VIEW),
+    }
+    if !v.findings.is_empty() { v.filter = .Changed }
+    v.refresh()
+    v
+}
+
+priv fn rows_of(n: u64, view: f32) -> ui.VList {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..n {
+        heights.push(ui.engine.units(ROW))
+        heads.push(false)
+    }
+    ui.VList.from(n + 1, 0, heights, heads, view, ROW * 4.0)
+}
+
+/// Rebuilds the list after the filter changed, keeping the picked request when it still shows.
+priv fn Viewer.refresh(mut v: Viewer) {
+    let shown: Vec<u64> = []
+    let needle = std.text.ascii_lower_str(v.query)
+    for i in 0..v.rows.len() {
+        let r = v.rows[i]
+        let kept = match v.filter {
+            .All => true,
+            .Changed => r.findings > 0,
+            .Failed => r.status >= 500 || r.status == 0,
+        }
+        if kept && (needle.is_empty() || std.text.ascii_lower_str("${r.method} ${r.path} ${r.status} #${r.seq}").contains(needle)) { shown.push(i) }
+    }
+    v.shown = move shown
+    v.list = rows_of(v.shown.len(), FIRST_VIEW)
+    let still = if v.picked is .Some(p) { v.shown.contains(p) } else { false }
+    if !still { v.pick(if v.shown.is_empty() { Option<u64>.None } else { Option.Some(v.shown[0]) }) }
+}
+
+priv fn Viewer.pick(mut v: Viewer, row: Option<u64>) {
+    v.picked = row
+    v.detail = if row is .Some(i) { detail_of(v, v.rows[i].at) } else { [] }
+    v.detail_list = rows_of(v.detail.len(), FIRST_VIEW)
+}
+
+/// Applies `msg`; `true` when the window should close.
+pub fn Viewer.apply(mut v: Viewer, move msg: Msg) -> bool {
+    match move msg {
+        .Pick(i) => if i < v.rows.len() { v.pick(.Some(i)) }
+        .Step { down, by } => {
+            if v.shown.is_empty() { return false }
+            let at: u64 = 0
+            for i in 0..v.shown.len() { if v.picked == Option.Some(v.shown[i]) { at = i } }
+            at = if down { std.num.min(at + by, v.shown.len() - 1) } else { at - std.num.min(by, at) }
+            v.pick(.Some(v.shown[at]))
+            // Keep the picked row a third of the way down.
+            let y = at.to_f32() * ROW - FIRST_VIEW / 3.0
+            let _ = v.list.scroll_to(ui.engine.units(if y > 0.0 { y } else { 0.0 }))
+        }
+        .Show(f) => {
+            v.filter = f
+            v.refresh()
+        }
+        .Find(q) => {
+            v.query = move q
+            v.refresh()
+        }
+        .ScrollList { dy, view } => {
+            v.list.view = ui.engine.units(view)
+            let _ = v.list.scroll_by(dy)
+        }
+        .ScrollDetail { dy, view } => {
+            v.detail_list.view = ui.engine.units(view)
+            let _ = v.detail_list.scroll_by(dy)
+        }
+        .Quit => return true
+    }
+    false
+}
+
+/// Everything about one request, as lines.
+fn detail_of(v: Viewer, at: u64) -> Vec<DetailRow> {
+    let e = v.trace.http[at]
+    let mine: Vec<hemostat.core.Finding> = [f.clone() for f in v.findings if f.seq == Option.Some(e.seq)]
+    let out: Vec<DetailRow> = []
+    let status_now = "${e.status}"
+    for f in mine { if f.kind is .Status { status_now = f.after.clone() } else if f.kind is .NoResponse { status_now = "no answer" } }
+    out.push(.Heading { text: "Status" })
+    let was = if e.status == 0 { "no answer" } else { "${e.status}" }
+    out.push(.Pair { left: was.clone(), right: status_now.clone(), tone: if was == status_now { Tone.Same } else { Tone.Changed } })
+    let others: Vec<DetailRow> = []
+    for f in mine {
+        if f.kind is .Header { others.push(.Pair { left: "${f.path}: ${f.before}", right: "${f.path}: ${f.after}", tone: .Changed }) }
+        if f.kind is .NPlusOne { others.push(.Pair { left: "${f.before} x ${f.path}", right: "${f.after} x ${f.path}", tone: .Changed }) }
+    }
+    if !others.is_empty() {
+        out.push(.Heading { text: "Headers and queries that changed" })
+        out.append_move(move others)
+    }
+    if !e.req_body.is_empty() {
+        out.push(.Heading { text: "Request body" })
+        for l in pretty(e.req_body) { out.push(.Line { text: l.text.clone(), tone: .Same }) }
+    }
+    out.push(.Heading { text: "Response body" })
+    if hemostat.core.header(e.res_headers, hemostat.core.ELIDED) is .Some(why) {
+        out.push(.Line { text: "not recorded: $why", tone: .Quiet })
+    } else if e.res_body.is_empty() && mine.is_empty() {
+        out.push(.Line { text: "empty", tone: .Quiet })
+    } else { side_by_side(e.res_body, mine, mut out) }
+    let first = true
+    for q in v.trace.sql {
+        if q.parent != Option.Some(e.seq) { continue }
+        if first { out.push(.Heading { text: "Recorded SQL" }) }
+        first = false
+        out.push(.Line { text: "${ms(q.duration_us)}  ${hemostat.core.count(q.rows_affected, "row")}  ${q.query}", tone: .Same })
+    }
+    out.push(.Heading { text: "Request headers" })
+    for h in e.req_headers { out.push(.Line { text: "${h.name}: ${h.value}", tone: .Quiet }) }
+    out.push(.Heading { text: "Response headers" })
+    for h in e.res_headers { out.push(.Line { text: "${h.name}: ${h.value}", tone: .Quiet }) }
+    out
+}
+
+/// A line of pretty-printed JSON and the path of the value on it. `closes` names the object or
+/// array a closing line ends.
+priv struct JsonLine { text: str, path: str, closes: str }
+
+/// The recorded body next to the live one. The report holds only what differs, so the live side is
+/// the recorded side with the findings applied.
+priv fn side_by_side(body: Vec<u8>, findings: Vec<hemostat.core.Finding>, mut out: Vec<DetailRow>) {
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..findings.len() {
+        let k = findings[i].kind
+        if k is .JsonChanged || k is .JsonType || k is .JsonRemoved { by_path.insert(findings[i].path.clone(), i) }
+        if k is .Body {
+            out.push(.Pair { left: findings[i].before.clone(), right: findings[i].after.clone(), tone: .Changed })
+            return
+        }
+    }
+    let gone: Option<str> = .None
+    for l in pretty(body) {
+        // Everything below a removed or replaced value goes with it.
+        if gone is .Some(p) && (is_inside(l.path, p) || l.closes == p) {
+            out.push(.Pair { left: l.text.clone(), right: "", tone: .Before })
+            continue
+        }
+        gone = .None
+        if !l.closes.is_empty() { added_to(l.closes, indent_of(l.text) + 2, findings, mut out) }
+        if !l.path.is_empty() && by_path.lookup(l.path) is .Some(i) {
+            let f = findings[i]
+            if f.kind is .JsonRemoved {
+                out.push(.Pair { left: l.text.clone(), right: "", tone: .Before })
+            } else {
+                let label = l.text[0..label_end(l.text)].clone()
+                out.push(.Pair { left: l.text.clone(), right: "$label${f.after}", tone: .Changed })
+            }
+            gone = .Some(l.path.clone())
+            continue
+        }
+        out.push(.Pair { left: l.text.clone(), right: l.text.clone(), tone: .Same })
+    }
+}
+
+/// Lines for the values that appeared directly inside `parent`.
+priv fn added_to(parent: str, indent: u64, findings: Vec<hemostat.core.Finding>, mut out: Vec<DetailRow>) {
+    for f in findings {
+        if !(f.kind is .JsonAdded) || !is_inside(f.path, parent) { continue }
+        let rest = f.path[parent.len()..].clone()
+        let deeper = rest[1..].contains(".") || rest[1..].contains("[")
+        if deeper { continue }
+        let name = if rest.starts_with(".") { "\"${rest[1..]}\": " } else { "" }
+        out.push(.Pair { left: "", right: "${" ".repeat(indent)}$name${f.after}", tone: .After })
+    }
+}
+
+priv fn is_inside(path: str, parent: str) -> bool {
+    path.len() > parent.len() && path.starts_with(parent) && (path.byte(parent.len()) == '.' || path.byte(parent.len()) == '[')
+}
+
+priv fn indent_of(s: str) -> u64 { s.len() - s.trim_start().len() }
+
+/// Where the value starts on a line such as `  "name": "x"`.
+priv fn label_end(s: str) -> u64 {
+    let from = indent_of(s)
+    if from < s.len() && s.byte(from) == '"' && (try s.find("\": ")).ok() is .Some(at) { at + 3 } else { from }
+}
+
+/// `body` as indented JSON, or its plain lines when it is something else.
+priv fn pretty(body: Vec<u8>) -> Vec<JsonLine> {
+    let out: Vec<JsonLine> = []
+    if (try std.json.Value.parse_bytes(body)).ok() is .Some(v) {
+        json_lines(v, "$", "", 0, mut out)
+        return out
+    }
+    for l in std.text.from_utf8_lossy(body).lines() { out.push(JsonLine { text: l.clone(), path: "", closes: "" }) }
+    out
+}
+
+priv fn json_lines(v: std.json.Value, path: str, label: str, depth: u64, mut out: Vec<JsonLine>) {
+    let pad = " ".repeat(depth * 2)
+    match v {
+        .Object { keys, values } => {
+            out.push(JsonLine { text: "$pad$label{", path: path.clone(), closes: "" })
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                json_lines(values.get(i), hemostat.core.field_path(path, k), "${std.json.encode<str>(k)}: ", depth + 1, mut out)
+            }
+            out.push(JsonLine { text: "$pad}", path: "", closes: path.clone() })
+        }
+        .List { items } => {
+            out.push(JsonLine { text: "$pad$label[", path: path.clone(), closes: "" })
+            for i in 0..items.len() { json_lines(items.get(i), "$path[$i]", "", depth + 1, mut out) }
+            out.push(JsonLine { text: "$pad]", path: "", closes: path.clone() })
+        }
+        _ => out.push(JsonLine { text: "$pad$label${v.encode()}", path: path.clone(), closes: "" }),
+    }
+}
+
+pub fn ms(us: u64) -> str {
+    let tenths = us % 1000 / 100
+    "${us / 1000}.$tenths ms"
+}

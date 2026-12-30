@@ -1,0 +1,208 @@
+/// Draws a `Viewer`: the requests with their timeline on the left, one request in full on the right.
+namespace hemostat.gui
+
+const MONO: f32 = 12.0
+/// Advance of one monospace character at `MONO` points.
+const CHAR: f32 = 7.25
+const LIST_W: f32 = 620.0
+
+/// Red and green are kept for recorded and live, so nothing else on screen uses them as decoration.
+priv struct Palette { t: ui.Theme, added: ui.Color, removed: ui.Color, changed: ui.Color, bar: ui.Color }
+
+priv fn palette() -> Palette {
+    Palette {
+        t: ui.Theme.dark(),
+        added: ui.Color.srgb(74u8, 190u8, 120u8, 1.0),
+        removed: ui.Color.srgb(235u8, 98u8, 92u8, 1.0),
+        changed: ui.Color.srgb(232u8, 178u8, 72u8, 1.0),
+        bar: ui.Color.srgb(96u8, 156u8, 230u8, 1.0),
+    }
+}
+
+pub fn draw(s: Viewer, mut v: ui.View<Msg>) {
+    let p = palette()
+    let width = v.width()
+    let height = v.height()
+    let root = v.style(ui.Style { bg: .Some(p.t.bg), color: .Some(p.t.text) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        top_bar(s, p, mut v)
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.t.border) }) })
+        v.row("panes", ui.Box { h: .Fill }) { mut v =>
+            request_list(s, p, height, mut v)
+            v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.t.border) }) })
+            detail_pane(s, p, width - LIST_W - 1.0, height, mut v)
+        }
+    }
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Step { down: true, by: 1 })
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Step { down: false, by: 1 })
+    v.key(ui.KeyIn.PageDown, ui.Mods {}, .Step { down: true, by: 20 })
+    v.key(ui.KeyIn.PageUp, ui.Mods {}, .Step { down: false, by: 20 })
+    v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { ctrl: true }, .Quit)
+}
+
+pub fn on(mut s: Viewer, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if s.apply(move msg) { cmds.quit() }
+    move cmds
+}
+
+priv fn top_bar(s: Viewer, p: Palette, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0), bg: .Some(p.t.surface) })
+    let title = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(p.t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.row("top", ui.Box { style: bar, gap: 14.0, align: .Center }) { mut v =>
+        v.text("title", s.title, title)
+        v.text("sum", summary(s), muted)
+        v.space()
+        v.row("find", ui.Box { w: .Fixed(220.0) }) { mut v =>
+            v.field("query", "Filter by path, method or status", s.query, ui.FieldSpec { h: .Fixed(30.0) }) { move q => .Find(move q) }
+        }
+        let labels = ["All", "Changed", "5xx"]
+        let active: u64 = match s.filter { .All => 0, .Changed => 1, .Failed => 2 }
+        ui.kit.tabs(mut v, "filter", labels, active, .Pill, .Dark) { i =>
+            .Show(if i == 1 { Filter.Changed } else if i == 2 { Filter.Failed } else { Filter.All })
+        }
+    }
+}
+
+pub fn summary(s: Viewer) -> str {
+    let changed: u64 = 0
+    for r in s.rows { if r.findings > 0 { changed += 1 } }
+    let out = hemostat.core.count(s.rows.len(), "request")
+    if !s.compared { return "$out, no report loaded" }
+    let general: u64 = 0
+    for f in s.findings { if f.seq is .None { general += 1 } }
+    let slow = if general > 0 { ", ${hemostat.core.count(general, "slower endpoint quantile")}" } else { "" }
+    "$out, ${if changed == 0 { "none" } else { "$changed" }} changed$slow"
+}
+
+/// The rows to draw: what the list says, stretched to the height the window has now.
+priv fn window_of(l: ui.VList, height: f32) -> ui.ListAt {
+    let at = l.shown()
+    let end = std.num.min(at.count, at.first + (height / ROW).to_u64() + 10)
+    ui.ListAt { end: std.num.max(at.end, end), ..at }
+}
+
+priv fn status_color(p: Palette, status: u64) -> ui.Color {
+    if status >= 500 || status == 0 { p.removed } else if status >= 400 { p.changed } else { p.added }
+}
+
+priv fn request_list(s: Viewer, p: Palette, height: f32, mut v: ui.View<Msg>) {
+    let base = ui.Style { pad: ui.Insets.xy(12.0, 0.0), hover_bg: .Some(ui.Color.over_srgb(p.t.bg, p.t.text, 0.06)), clip_children: true }
+    let plain = v.style(base)
+    let picked = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.t.bg, p.t.text, 0.14)), ..base })
+    let mono = ui.Font.sized(MONO, ui.FACE_MONO)
+    let text = v.style(ui.Style { font: mono })
+    let quiet = v.style(ui.Style { font: mono, color: .Some(p.t.muted) })
+    let good = v.style(ui.Style { font: mono, color: .Some(status_color(p, 200)) })
+    let warn = v.style(ui.Style { font: mono, color: .Some(status_color(p, 400)) })
+    let bad = v.style(ui.Style { font: mono, color: .Some(status_color(p, 500)) })
+    let track = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.t.bg, p.t.text, 0.05)), radius: 2.0, clip_children: true })
+    let fill = v.style(ui.Style { bg: .Some(p.bar), radius: 2.0 })
+    let fill_changed = v.style(ui.Style { bg: .Some(p.changed), radius: 2.0 })
+    v.col("left", ui.Box { w: .Fixed(LIST_W), h: .Fill }) { mut v =>
+        if s.shown.is_empty() {
+            v.text("none", "  No request matches.", quiet)
+            return
+        }
+        let at = window_of(s.list, height)
+        v.list("requests", ui.Box { h: .Fill, w: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                let ix = s.shown[i]
+                let r = s.rows[ix]
+                let look = if s.picked == Option.Some(ix) { picked } else { plain }
+                v.row_ix(i, ui.Box { h: .Fixed(ROW), style: look, gap: 8.0, align: .Center }) { mut v =>
+                    v.on_click(.Pick(ix))
+                    cell(mut v, "seq", "${r.seq}", 44.0, quiet)
+                    cell(mut v, "status", if r.status == 0 { "---" } else { "${r.status}" }, 26.0, if r.status >= 500 || r.status == 0 { bad } else if r.status >= 400 { warn } else { good })
+                    cell(mut v, "method", r.method, 48.0, quiet)
+                    cell(mut v, "path", r.path, 230.0, text)
+                    cell(mut v, "diffs", if r.findings > 0 { "${r.findings}~" } else { "" }, 34.0, warn)
+                    let wide: f32 = 150.0
+                    v.row("track", ui.Box { w: .Fixed(wide), h: .Fixed(8.0), style: track }) { mut v =>
+                        let bar = std.num.max(3.0, (r.to - r.from) * wide)
+                        v.rect("before", ui.Box { w: .Fixed(std.num.min(r.from * wide, wide - bar)), h: .Fixed(8.0) })
+                        v.rect("bar", ui.Box { w: .Fixed(bar), h: .Fixed(8.0), style: if r.findings > 0 { fill_changed } else { fill } })
+                    }
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+            if e.kind is .Wheel { dy, .. } { .Send(.ScrollList { dy, view: e.rect.h }) } else { .Pass }
+        }
+    }
+}
+
+/// One line of text cut to `w` points, because a row has room for one line only.
+priv fn cell(mut v: ui.View<Msg>, key: str, s: str, w: f32, style: ui.StyleId) {
+    v.text_box(key, cut(s, w), .Fixed(w), .Hug, style)
+}
+
+pub fn cut(s: str, w: f32) -> str {
+    let room = std.num.max(1.0, w / CHAR).to_u64()
+    if s.char_count() <= room { return s.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n + 1 >= room { break }
+        out.push_char(c)
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+priv fn detail_pane(s: Viewer, p: Palette, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let mono = ui.Font.sized(MONO, ui.FACE_MONO)
+    let text = v.style(ui.Style { font: mono })
+    let quiet = v.style(ui.Style { font: mono, color: .Some(p.t.muted) })
+    let heading = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.t.muted) })
+    let head_row = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 0.0 } })
+    let pad = ui.Style { pad: ui.Insets.xy(14.0, 0.0), clip_children: true }
+    let same = v.style(pad)
+    let red = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.t.bg, p.removed, 0.2)), ..pad })
+    let green = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.t.bg, p.added, 0.2)), ..pad })
+    let head = v.style(ui.Style { pad: ui.Insets.xy(14.0, 10.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MONO) })
+    v.col("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let .Some(row) = s.picked else {
+            v.row("empty", ui.Box { style: head }) { mut v => v.text("hint", "Pick a request to see it in full.", quiet) }
+            return
+        }
+        let r = s.rows[row]
+        v.row("head", ui.Box { style: head, gap: 12.0, align: .Center }) { mut v =>
+            v.text("what", cut("#${r.seq} ${r.method} ${r.path}", width - 160.0), title)
+            v.text("took", ms(r.duration_us), quiet)
+        }
+        let half = width / 2.0
+        if s.compared {
+            v.row("sides", ui.Box { style: v.style(ui.Style {}) }) { mut v =>
+                v.row("l", ui.Box { w: .Fixed(half), style: same }) { mut v => v.text("t", "recorded", heading) }
+                v.row("r", ui.Box { w: .Fixed(half), style: same }) { mut v => v.text("t", "live", heading) }
+            }
+        }
+        let at = window_of(s.detail_list, height)
+        v.list("lines", ui.Box { h: .Fill, w: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                match s.detail[i] {
+                    .Heading { text: words } => v.row_ix(i, ui.Box { h: .Fixed(ROW), style: head_row }) { mut v => v.text("t", words, heading) }
+                    .Line { text: words, tone } => v.row_ix(i, ui.Box { h: .Fixed(ROW), style: same, align: .Center }) { mut v =>
+                        v.text("t", cut(words, width - 28.0), if tone == .Quiet { quiet } else { text })
+                    }
+                    .Pair { left, right, tone } => v.row_ix(i, ui.Box { h: .Fixed(ROW) }) { mut v =>
+                        if !s.compared {
+                            v.row("l", ui.Box { w: .Fill, h: .Fixed(ROW), style: same, align: .Center }) { mut v => v.text("t", cut(left, width - 28.0), text) }
+                            return
+                        }
+                        let l = if tone == .Before || tone == .Changed { red } else { same }
+                        let g = if tone == .After || tone == .Changed { green } else { same }
+                        v.row("l", ui.Box { w: .Fixed(half), h: .Fixed(ROW), style: l, align: .Center }) { mut v => v.text("t", cut(left, half - 28.0), text) }
+                        v.row("r", ui.Box { w: .Fixed(half), h: .Fixed(ROW), style: g, align: .Center }) { mut v => v.text("t", cut(right, half - 28.0), text) }
+                    }
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+            if e.kind is .Wheel { dy, .. } { .Send(.ScrollDetail { dy, view: e.rect.h }) } else { .Pass }
+        }
+    }
+}
