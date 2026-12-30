@@ -41,6 +41,8 @@ Passwords, tokens, cookies, API keys and similar values are replaced with `[REDA
 
 It cannot recognise a secret in a field with an ordinary name. Name such fields with `--redact-keys internal_ref,legacy_code`. Look through a trace before you share it.
 
+Some fields only sound like secrets. An API that calls its documents sessions has a plain id in `sessionId`, and with that masked no later request finds its document. Keep it with `--keep-keys sessionId`. The name has to match exactly, and a value with the shape of a known token is masked anyway.
+
 ## Replay
 
 ```sh
@@ -60,7 +62,19 @@ GET /posts
   query now runs 5 times (was 0): SELECT name FROM authors WHERE id = ?  (13 times, first #1)
 ```
 
-Ids, cookies and tokens the new build hands out replace the recorded ones in later requests, so a login or a created cart keeps working.
+Ids, cookies and tokens the new build hands out replace the recorded ones in later requests, also inside JSON in a query string, so a login or a created cart keeps working.
+
+When something had to be sent as `[REDACTED]`, the report ends with the names, because the server may have refused it for that reason. It also lists the fields that held nothing but new times and random ids, ready to paste after `--ignore-fields`.
+
+### When the login is somewhere else
+
+With Supabase, Auth0 or Keycloak the token comes from another server, so the recording holds only its mask. Pass a fresh one:
+
+```sh
+hemostat replay session.trace --target http://127.0.0.1:3001 --header "Authorization: Bearer $TOKEN"
+```
+
+That one token goes out with every request. To replay several users, use test accounts and record with `--no-redact`: the trace then holds their tokens as they are, so treat it like a password and never commit it.
 
 | Option | Use |
 | --- | --- |
@@ -159,6 +173,7 @@ A `.trace` file is a SQLite database with one session. Any SQLite tool can open 
 - It reads PostgreSQL and Redis over unencrypted connections only. It declines TLS on a PostgreSQL client's behalf. Redis connections that subscribe are relayed and not recorded.
 - SQLite statements are recorded only if the server reports them.
 - `--overlap` repeats the recorded timing as closely as the network allows and cannot steer threads inside the server. A race with a window of microseconds may need many attempts or not come back at all. It cannot be combined with chaos faults.
-- With several requests in flight, a statement goes to the request with the same `traceparent`, which sqlcommenter can add. Without one, Hemostat guesses. Redis has no place for a `traceparent`.
+- With several requests in flight, a statement goes to the request with the same `traceparent`, which sqlcommenter can add. Without one, Hemostat guesses. A request that overlapped another is then reported for a repeated query only if it runs it more often than any recorded request to that endpoint. Redis has no place for a `traceparent`.
+- p95 is compared from 20 requests to an endpoint on, and p50 from 5.
 - Bodies over 8 MB (`--max-body`) and bodies in a coding it cannot open, such as brotli, are left out and marked. Requests without their body are skipped in a replay.
 - JSON key names written with `\u` escapes are not recognised as sensitive.
