@@ -16,10 +16,9 @@
 
 <br>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/shrink-dark.svg">
-  <img src="assets/shrink-light.svg" alt="A grid of 500 recorded requests with three marked. Hemostat keeps those three: create a cart, delete it, pay for it. The last one answers 500." width="900">
-</picture>
+<a href="assets/film.mp4"><img src="assets/film.gif" alt="A glowing red 500 bleeds. A drop falls, two jaws shut on it, and the mark becomes the word hemostat." width="900"></a>
+
+[Watch the film](assets/film.mp4) (45 seconds, with sound)
 
 </div>
 
@@ -91,6 +90,11 @@ POST /carts/:id/pay answered 500
   #302 DELETE /carts/60e1054a-c3f3-4ae2-a251-113f88371955
   #452 POST /carts/60e1054a-c3f3-4ae2-a251-113f88371955/pay
 ```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/shrink-dark.svg">
+  <img src="assets/shrink-light.svg" alt="A grid of 500 recorded requests with three marked. Hemostat keeps those three: create a cart, delete it, pay for it. The last one answers 500." width="900">
+</picture>
 
 > [!WARNING]
 > A replay sends every recorded POST and DELETE again. Point it at a test copy, never at production.
@@ -171,6 +175,8 @@ demo/run.sh ./hemostat   # every command against a real server
 ```
 
 [`AGENTS.md`](AGENTS.md) describes the packages, the checks and the rules that are easy to break.
+
+The film and the [poster](assets/poster.png) are Blood programs too, made with [Bloodshot](https://github.com/anomalyco/bloodshot). [`assets/film/build.sh`](assets/film/build.sh) renders them again.
 
 ## License
 

@@ -1,11 +1,11 @@
-"""Draws every picture in this directory except the video and the viewer's screenshot.
+"""Draws the logo and the diagrams in this directory. film/build.sh makes the film and the posters.
 
     pip install fonttools && python3 assets/build.py
 
-Needs JetBrains Mono (--fonts) and Google Chrome or Chromium for the PNGs. Text becomes outlines, so
-the pictures look the same on a machine without the font. The numbers are those of demo/run.sh.
+Needs JetBrains Mono (--fonts). Text becomes outlines, so the pictures look the same on a machine
+without the font. The numbers are those of demo/run.sh.
 """
-import argparse, shutil, subprocess, tempfile
+import argparse
 from pathlib import Path
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
@@ -116,27 +116,8 @@ def flow(t):
     return svg(900, 396, "".join(b), "While recording, HTTP traffic and database queries pass through Hemostat into one trace file. Replay, shrink, chaos and mcp work from that file.")
 
 
-def social():
-    t = DARK
-    return svg(1280, 640, f'<rect width="1280" height="640" fill="{t["ground"]}"/>' + mark(80, 72, 72, t["ink"], t["red"])
-               + text(180, 128, "hemostat", 62, t["ink"], "ExtraBold")
-               + text(80, 226, "Record API traffic. Replay it on the next build.", 30, t["ink"])
-               + text(80, 270, "Shrink a failure to the requests that cause it.", 30, t["ink"])
-               + f'<g transform="translate(80 340) scale(1.302)">{shrink_picture(0, 0, t)}</g>', "Hemostat")
-
-
-def png(source, target, w, h):
-    chrome = next(c for c in ("google-chrome", "chromium", "chromium-browser") if shutil.which(c))
-    with tempfile.TemporaryDirectory() as d:
-        page = Path(d) / "page.html"
-        page.write_text(f'<body style="margin:0">{source.replace(f"""width="{w}" height="{h}" role""", f"""width="{w}" height="{h}" style="display:block" role""")}</body>')
-        subprocess.run([chrome, "--headless", "--disable-gpu", "--hide-scrollbars", "--default-background-color=00000000", f"--window-size={w},{h}",
-                        f"--screenshot={target}", page.as_uri()], check=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-
-
 (OUT / "icon.svg").write_text(icon())
 for name, t in (("dark", DARK), ("light", LIGHT)):
     (OUT / f"logo-{name}.svg").write_text(logo(t))
     (OUT / f"shrink-{name}.svg").write_text(hero(t))
     (OUT / f"flow-{name}.svg").write_text(flow(t))
-png(social(), OUT / "social.png", 1280, 640)

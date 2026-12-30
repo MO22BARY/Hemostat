@@ -19,4 +19,4 @@ Done on 30 December 2026: `ci` passed on GitHub, and `release` built the command
    ```
 
 4. Submit the same description to madewithblood.com.
-5. Publish [the article](redactor-proof.md) and [the video](../assets/demo.mp4). `demo/video.py` makes the video again from a real run.
+5. Publish [the article](redactor-proof.md), [the film](../assets/film.mp4), [the poster](../assets/poster.png) and [the terminal recording](../assets/demo.mp4). `demo/video.py` makes the recording again from a real run, and `assets/film/build.sh` the film and the poster.

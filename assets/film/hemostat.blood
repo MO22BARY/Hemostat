@@ -1,0 +1,740 @@
+/// Hemostat. One request in 500 fails, and the clamp closes on the three that cause it.
+/// Stage coordinates: 960 x 540 points, 120 BPM. Every figure on screen comes from the demos in
+/// https://github.com/MO22BARY/hemostat: 500 requests to 3 in 11 runs, 122 to 2, 1 query against 11.
+namespace bloodshot.hemostat
+
+priv const W: f32 = 960.0
+priv const H: f32 = 540.0
+priv const TITLE: u8 = 16u8
+priv const MONO: u8 = 17u8
+
+priv const GROUND: ui.Color = ui.Color.srgb(6u8, 4u8, 5u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(255u8, 58u8, 44u8, 1.0)
+priv const HOT: ui.Color = ui.Color.srgb(255u8, 226u8, 214u8, 1.0)
+priv const DEEP: ui.Color = ui.Color.srgb(150u8, 26u8, 20u8, 1.0)
+priv const DUST: ui.Color = ui.Color.srgb(206u8, 100u8, 86u8, 1.0)
+priv const EMBER: ui.Color = ui.Color.srgb(74u8, 14u8, 13u8, 1.0)
+
+// Where each shot starts, in seconds. All fall on a beat.
+priv const FAILS: f32 = 3.0
+priv const CODE: f32 = 4.0
+priv const CLAMP: f32 = 6.5
+priv const RECORD: f32 = 10.0
+priv const REPLAY: f32 = 14.0
+priv const SHRINK: f32 = 18.5
+priv const SECRET: f32 = 27.5
+priv const RACE: f32 = 31.0
+priv const QUERY: f32 = 34.5
+priv const CHANT: f32 = 38.0
+priv const LOCKUP: f32 = 39.5
+priv const END: f32 = 45.0
+
+// The three requests of the demo, counted from zero.
+priv const CAUSE: [u64; 3] = [151, 301, 451]
+
+priv const JAW: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><path fill='#ff3a2c' d='M2 0H8Q10 0 10 2V12H13.5Q15.6 12 14.6 13.8A8.8 8.8 0 0 0 14.6 26.2Q15.6 28 13.5 28H10V38Q10 40 8 40H2Q0 40 0 38V2Q0 0 2 0Z'/></svg>"
+priv const JAW_R: str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><path fill='#ff3a2c' transform='matrix(-1 0 0 1 40 0)' d='M2 0H8Q10 0 10 2V12H13.5Q15.6 12 14.6 13.8A8.8 8.8 0 0 0 14.6 26.2Q15.6 28 13.5 28H10V38Q10 40 8 40H2Q0 40 0 38V2Q0 0 2 0Z'/></svg>"
+
+// ── Small tools ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn at(s: f32) -> u64 { (s.to_f64() * 1_000_000_000.0).to_u64() }
+
+/// Progress from `from` over `dur` seconds, eased.
+priv fn go(t: f32, from: f32, dur: f32, ease: bloodshot.Ease) -> f32 {
+    bloodshot.ease_at(ease, ui.clamp01((t - from) / dur))
+}
+
+/// 1 at `from`, gone after `dur` seconds.
+priv fn hit(t: f32, from: f32, dur: f32) -> f32 {
+    if t < from { return 0.0 }
+    let w = 1.0 - ui.clamp01((t - from) / dur)
+    w * w * w
+}
+
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+
+/// A fixed number in 0..1 for index `i`.
+priv fn dice(i: u64, salt: u64) -> f32 {
+    let x = (i * 2654435761u64 + salt * 40503u64 + 97u64) % 4294967296u64
+    let y = (x ^ (x >> 13u64)) * 1274126177u64 % 4294967296u64
+    ((y ^ (y >> 16u64)) % 10000u64).to_f32() / 10000.0
+}
+
+priv fn cap(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, a: f32) {
+    if a <= 0.003 || w <= 0.0 || h <= 0.0 { return }
+    let p = [ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + w, y), ui.canvas.Pt.new(x + w, y + h), ui.canvas.Pt.new(x, y + h)]
+    st.fill_polygon(p, ink, a)
+}
+
+/// An ellipse that draws out into a falling drop as `tail` goes from 0 to 1.
+priv fn drop(mut st: bloodshot.Stage, x: f32, y: f32, rx: f32, ry: f32, tail: f32, ink: ui.Color, a: f32) {
+    let pts: Vec<ui.canvas.Pt> = []
+    for i in 0..64 {
+        let u = i.to_f32() / 64.0 * std.f32.TAU
+        let c = std.f32.cos(u)
+        // The top narrows to a point and rises; the bottom stays round.
+        let slim = std.f32.pow(std.f32.abs(std.f32.sin(u * 0.5)) + 0.0001, 1.15 * tail)
+        let up = (1.0 + c) * 0.5
+        pts.push(ui.canvas.Pt.new(x + std.f32.sin(u) * rx * slim, y - c * ry - up * up * up * ry * 0.9 * tail))
+    }
+    st.fill_polygon(pts, ink, a)
+}
+
+/// A drip hanging from `y`: a column with a round, heavier end.
+priv fn drip(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, len: f32, ink: ui.Color, a: f32) {
+    if len <= 0.5 { return }
+    cap(mut st, x - w * 0.5, y, w, len, ink, a)
+    drop(mut st, x, y + len, w * 0.86, w * 0.86, 0.8, ink, a)
+}
+
+priv fn small(mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color, a: f32) {
+    if a <= 0.01 { return }
+    let style = bloodshot.TypeStyle.new(size, MONO, ui.Color { a: ink.a * ui.clamp01(a), ..ink })
+    st.type_line(mut v, key, text, bloodshot.StyledTextSpec { x, y, style })
+}
+
+/// The first `n` characters of an ASCII line.
+priv fn typed(text: str, u: f32) -> str {
+    let n = (text.len.to_f32() * ui.clamp01(u)).to_u64()
+    text[0..n].clone()
+}
+
+// ── The rig: every piece of display type, shaped once ───────────────────────────────────────────
+
+pub struct Film {
+    requests: bloodshot.DisplayLine
+    fails: bloodshot.DisplayLine
+    code: bloodshot.DisplayLine
+    word: bloodshot.DisplayLine
+    record: bloodshot.DisplayLine
+    replay: bloodshot.DisplayLine
+    shrink: bloodshot.DisplayLine
+    times: bloodshot.DisplayLine
+    secrets: bloodshot.DisplayLine
+    disk: bloodshot.DisplayLine
+    races: bloodshot.DisplayLine
+    too: bloodshot.DisplayLine
+    same: bloodshot.DisplayLine
+    json: bloodshot.DisplayLine
+    record2: bloodshot.DisplayLine
+    replay2: bloodshot.DisplayLine
+    shrink2: bloodshot.DisplayLine
+    digits: Vec<bloodshot.DisplayLine>
+    jaw_l: bloodshot.SvgDocument
+    jaw_r: bloodshot.SvgDocument
+    mono_em: f32
+}
+
+priv fn face(size: f32) -> bloodshot.DisplayFace {
+    bloodshot.DisplayFace { slot: TITLE, size_pt: size, tracking_em: 0.004 }
+}
+
+
+priv fn new_film() -> Film needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    if !bloodshot.register_font_file("assets/fonts/anton.ttf", TITLE) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, "assets/fonts/anton.ttf is missing")
+    }
+    if !bloodshot.register_font_file("assets/fonts/jetbrains-mono-800.ttf", MONO) {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, "assets/fonts/jetbrains-mono-800.ttf is missing")
+    }
+    let digits: Vec<bloodshot.DisplayLine> = []
+    for i in 0..10 { digits.push(bloodshot.DisplayLine.shape("$i", bloodshot.DisplayFace { shape_scale: .Some(1.5), ..face(200.0) })?) }
+    let mono = bloodshot.DisplayFace { slot: MONO, size_pt: 112.0, tracking_em: -0.03 }
+    Film {
+        requests: bloodshot.DisplayLine.shape("500 REQUESTS", face(150.0))?
+        fails: bloodshot.DisplayLine.shape("ONE FAILS", face(150.0))?
+        code: bloodshot.DisplayLine.shape("500", bloodshot.DisplayFace { shape_scale: .Some(1.5), ..face(300.0) })?
+        word: bloodshot.DisplayLine.shape("hemostat", mono)?
+        record: bloodshot.DisplayLine.shape("RECORD", face(96.0))?
+        replay: bloodshot.DisplayLine.shape("REPLAY", face(96.0))?
+        shrink: bloodshot.DisplayLine.shape("SHRINK", face(96.0))?
+        times: bloodshot.DisplayLine.shape("289 TIMES", face(96.0))?
+        secrets: bloodshot.DisplayLine.shape("NO SECRET", face(96.0))?
+        disk: bloodshot.DisplayLine.shape("REACHES THE DISK", face(96.0))?
+        races: bloodshot.DisplayLine.shape("EVEN", face(96.0))?
+        too: bloodshot.DisplayLine.shape("RACES", face(96.0))?
+        same: bloodshot.DisplayLine.shape("SAME JSON", face(96.0))?
+        json: bloodshot.DisplayLine.shape("11 QUERIES", face(96.0))?
+        record2: bloodshot.DisplayLine.shape("RECORD", bloodshot.DisplayFace { shape_scale: .Some(2.0), ..face(260.0) })?
+        replay2: bloodshot.DisplayLine.shape("REPLAY", bloodshot.DisplayFace { shape_scale: .Some(2.0), ..face(260.0) })?
+        shrink2: bloodshot.DisplayLine.shape("SHRINK", bloodshot.DisplayFace { shape_scale: .Some(2.0), ..face(260.0) })?
+        digits
+        jaw_l: bloodshot.parse_svg(JAW)?
+        jaw_r: bloodshot.parse_svg(JAW_R)?
+        mono_em: bloodshot.exact_advance("0000000000", 100.0, MONO) / 1000.0
+    }
+}
+
+/// `n` in tabular digits, its left edge at `x` and its feet at `y`.
+priv fn number(f: Film, mut st: bloodshot.Stage, n: u64, x: f32, y: f32, scale: f32, ink: ui.Color, a: f32) {
+    let cell = f.digits[0].width_pt * scale * 1.02
+    let text = "$n"
+    for i in 0..text.len() {
+        let d = (text.byte(i) - '0').to_u64()
+        f.digits[d].draw(mut st, bloodshot.DisplaySpot { x: x + cell * (i.to_f32() + 0.5), y, scale, ink, alpha: a })
+    }
+}
+
+/// The mark, `size` points wide, with its jaws `gap` points further apart than when closed.
+priv fn mark(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, size: f32, gap: f32, a: f32) {
+    let l = ui.Rect.new(x - size * 0.5 - gap, y - size * 0.5, size, size)
+    let r = ui.Rect.new(x - size * 0.5 + gap, y - size * 0.5, size, size)
+    let style = bloodshot.SvgStyle { opacity: a, tolerance: 0.05 }
+    bloodshot.draw_svg(mut v, mut st, f.jaw_l, bloodshot.SvgStyle { key: "${key}l", rect: l, ..style }) ?? ()
+    bloodshot.draw_svg(mut v, mut st, f.jaw_r, bloodshot.SvgStyle { key: "${key}r", rect: r, ..style }) ?? ()
+}
+
+/// A shot title: rises in at `from`, one line of 96-point capitals.
+priv fn title(line: bloodshot.DisplayLine, mut st: bloodshot.Stage, x: f32, y: f32, t: f32, from: f32, ink: ui.Color) {
+    if t < from { return }
+    let rise = bloodshot.MaskedRise { since_s: t - from, gap_s: 0.022, response_s: 0.34, travel_em: 0.35 }
+    let spot = bloodshot.DisplaySpot { x, y, align: 0.0, ink }
+    let em = line.face.size_pt
+    line.draw_with(mut st, spot) { i, n =>
+        let p = rise.pose(i, n, em)
+        bloodshot.GlyphPose { alpha: ui.clamp01((t - from - i.to_f32() * 0.022) / 0.10), ..p }
+    }
+}
+
+// ── Shots ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Traffic crosses the frame. Then everything stops, because one request failed.
+priv fn traffic(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let run = if t < FAILS { t } else { FAILS + 0.10 * go(t, FAILS, 0.35, bloodshot.Ease.CubicOut) }
+    let lit = 0.25 + 0.75 * ui.clamp01(t / 0.6)
+    let cool = if t < FAILS { 1.0 } else { mix(1.0, 0.45, go(t, FAILS, 0.3, bloodshot.Ease.CubicOut)) }
+    for lane in 0..13 {
+        let y = 34.0 + lane.to_f32() * 39.0
+        let speed = 250.0 + 320.0 * dice(lane, 3u64)
+        for i in 0..9 {
+            let gap: f32 = 1240.0 / 9.0
+            let len = 24.0 + 66.0 * dice(lane * 31 + i, 7u64)
+            let raw = i.to_f32() * gap + dice(lane, 11u64) * gap + run * speed
+            let x = raw - std.f32.floor(raw / 1240.0) * 1240.0 - 140.0
+            // Quieter behind the words.
+            let mid = 1.0 - 0.72 * hump(y, 270.0, 120.0) * ui.clamp01((t - 0.9) / 0.4)
+            let failing = lane == 6 && i == 4
+            let a = lit * cool * mid * (0.35 + 0.65 * dice(lane * 17 + i, 5u64))
+            if !failing { cap(mut st, x, y - 2.5, len, 5.0, DEEP, a) }
+        }
+    }
+    let em = f.requests.face.size_pt
+    if t < FAILS {
+        let rise = bloodshot.MaskedRise { since_s: t - 1.0, gap_s: 0.018, response_s: 0.38, travel_em: 0.4 }
+        let spot = bloodshot.DisplaySpot { x: W * 0.5, y: f.requests.baseline_for_center(270.0), ink: RED }
+        f.requests.draw_with(mut st, spot) { i, n =>
+            let p = rise.pose(i, n, em)
+            bloodshot.GlyphPose { alpha: ui.clamp01((t - 1.0 - i.to_f32() * 0.018) / 0.1), ..p }
+        }
+    } else {
+        let punch = hit(t, FAILS, 0.4)
+        let ink = bloodshot.mix_color(RED, HOT, 0.85 * hit(t, FAILS, 0.7))
+        f.fails.draw(mut st, bloodshot.DisplaySpot { x: W * 0.5, y: f.fails.baseline_for_center(270.0), scale: 1.0 + 0.10 * punch, ink })
+    }
+}
+
+/// A bump of width `w` around `c`.
+priv fn hump(x: f32, c: f32, w: f32) -> f32 {
+    let d = ui.clamp01(1.0 - std.f32.abs(x - c) / w)
+    d * d * (3.0 - 2.0 * d)
+}
+
+/// The status code fills the frame and bleeds. The last drop falls into the next shot.
+priv fn bleed(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let s = t - CODE
+    let fade = 1.0 - go(t, 5.7, 0.55, bloodshot.Ease.CubicInOut)
+    let ink = bloodshot.mix_color(RED, HOT, 0.8 * hit(t, CODE, 0.6))
+    let sole = f.code.baseline_for_center(214.0)
+    let zoom = 1.0 + 0.09 * hit(t, CODE, 0.45)
+    f.code.draw(mut st, bloodshot.DisplaySpot { x: W * 0.5, y: sole, scale: zoom, ink, alpha: fade })
+    small(mut v, mut st, "path", "POST /carts/:id/pay", 480.0 - 19.0 * f.mono_em * 20.0 * 0.5, 474.0, 20.0, RED, fade * ui.clamp01((s - 0.35) / 0.2))
+    // Three drips a digit, rooted in the flat of its foot.
+    for i in 0..9 {
+        let foot = W * 0.5 - f.code.width_pt * 0.5 + f.code.cluster_mid_x(i / 3)
+        let x = foot + ((i % 3).to_f32() - 1.0) * 27.0 + 12.0 * (dice(i, 21u64) - 0.5)
+        let w = 6.0 + 7.0 * dice(i, 23u64)
+        let start = CODE + 0.2 + 0.6 * dice(i, 25u64)
+        let len = 16.0 + (24.0 + 88.0 * dice(i, 28u64)) * go(t, start, 1.7, bloodshot.Ease.QuadOut)
+        if t > start { drip(mut st, x, sole - 16.0, w, len, ink, fade) }
+    }
+}
+
+/// One drop falls. The jaws shut on it, and the mark becomes the name.
+priv fn clamp(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32, fall_from: f32, from: f32) {
+    let settle = go(t, from + 0.85, 0.65, bloodshot.Ease.ExpoInOut)
+    let size = mix(250.0, 118.0, settle)
+    let half = (118.0 + 34.0 + f.word.width_pt) * 0.5
+    let x = mix(W * 0.5, W * 0.5 - half + 59.0, settle)
+    let y = mix(262.0, 246.0, settle)
+    let unit = size / 40.0
+    // The drop.
+    let r = 6.4 * unit * mix(0.35, 1.0, go(t, fall_from, from - fall_from, bloodshot.Ease.CubicInOut))
+    let squash = hit(t, from, 0.35)
+    let tail = if t < from { 1.0 - go(t, from - 0.12, 0.12, bloodshot.Ease.CubicIn) } else { 0.0 }
+    let top = mix(-60.0, y, go(t, fall_from, from - fall_from - 0.10, bloodshot.Ease.CubicOut))
+    drop(mut st, x, top, r * (1.0 - 0.16 * squash), r * (1.0 + 0.16 * squash), tail, HOT, 1.0)
+    // The jaws accelerate all the way into the stop.
+    let shut = go(t, from - 0.42, 0.42, bloodshot.Ease.CubicIn)
+    if shut > 0.0 {
+        let gap = 620.0 * (1.0 - shut) + 5.0 * hit(t, from, 0.22) * std.f32.sin((t - from) * 70.0)
+        mark(f, mut st, mut v, "clamp", x, y, size, gap, 1.0)
+    }
+    // Sparks where the jaws met.
+    let burst = t - from
+    if burst > 0.0 && burst < 0.7 {
+        for i in 0..26 {
+            let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+            let ang = (dice(i, 31u64) - 0.5) * 2.2
+            let v0 = 300.0 + 520.0 * dice(i, 33u64)
+            let d = v0 * burst * (1.0 - 0.55 * burst)
+            let sx = x + side * std.f32.sin(ang) * d * 0.55
+            let sy = y - std.f32.cos(ang) * side * d + 420.0 * burst * burst
+            let g = 1.0 - ui.clamp01(burst / (0.35 + 0.35 * dice(i, 35u64)))
+            cap(mut st, sx - 1.6, sy - 1.6, 3.2, 3.2, bloodshot.mix_color(RED, HOT, g), g)
+        }
+    }
+    // The name comes out from behind the mark.
+    let wt = t - from - 1.15
+    if wt > 0.0 {
+        let left = x + 59.0 + 34.0
+        let feet = y + f.word.cap_pt * 0.5
+        f.word.draw_with(mut st, bloodshot.DisplaySpot { x: left, y: feet, align: 0.0, ink: RED }) { i, n =>
+            let u = ui.clamp01((wt - i.to_f32() * 0.03) / 0.34)
+            let e = bloodshot.ease_at(bloodshot.Ease.ExpoOut, u)
+            bloodshot.GlyphPose { dx: -46.0 * (1.0 - e), alpha: ui.clamp01(u * 3.0) }
+        }
+    }
+}
+
+/// The client talks to the server through the mark, and every request lands on the tape.
+priv fn record_shot(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let s = t - RECORD
+    title(f.record, mut st, 60.0, 128.0, t, RECORD, RED)
+    let done = go(t, RECORD + 0.5, 2.7, bloodshot.Ease.CubicInOut)
+    let n = (500.0 * done + 0.001).to_u64()
+    // The figure changes on the half beat. One that changed every frame would strobe.
+    let shown = (500.0 * go(RECORD + std.f32.floor(s * 4.0 + 0.001) / 4.0, RECORD + 0.5, 2.7, bloodshot.Ease.CubicInOut) + 0.001).to_u64()
+    let shown = if s >= 3.25 { 500 } else { shown }
+    let cell = f.digits[0].width_pt * 0.48 * 1.02
+    let places: f32 = if shown >= 100 { 3.0 } else if shown >= 10 { 2.0 } else { 1.0 }
+    number(f, mut st, shown, 900.0 - cell * places, 128.0, 0.48, RED, ui.clamp01(s / 0.15))
+
+    let y: f32 = 252.0
+    let a = ui.clamp01(s / 0.25)
+    cap(mut st, 60.0, y - 1.0, 840.0, 2.0, EMBER, a)
+    node(mut st, 60.0, y, 128.0, a)
+    node(mut st, 772.0, y, 128.0, a)
+    small(mut v, mut st, "c", "client", 60.0 + 64.0 - 3.0 * f.mono_em * 17.0, y - 11.0, 17.0, RED, a)
+    small(mut v, mut st, "s", "server", 772.0 + 64.0 - 3.0 * f.mono_em * 17.0, y - 11.0, 17.0, RED, a)
+    // Requests go right above the wire; answers come back below it.
+    for i in 0..9 {
+        let born = RECORD + 0.35 + i.to_f32() * 0.36
+        let u = (t - born) / 0.62
+        if u > 0.0 && u < 1.0 { cap(mut st, mix(190.0, 738.0, u), y - 13.0, 30.0, 6.0, RED, 1.0) }
+        let w = (t - born - 0.66) / 0.62
+        if w > 0.0 && w < 1.0 { cap(mut st, mix(740.0, 192.0, w), y + 7.0, 30.0, 6.0, DEEP, 1.0) }
+    }
+    cap(mut st, 440.0, y - 40.0, 80.0, 80.0, GROUND, a)
+    mark(f, mut st, mut v, "m", 480.0, y, 64.0, 0.0, a)
+    drop(mut st, 480.0, y, 10.2, 10.2, 0.0, HOT, a)
+    // The tape: one tick a request. The failure is on it too.
+    let head = 60.0 + 840.0 * done
+    if done > 0.0 && done < 1.0 {
+        cap(mut st, 479.0, y + 34.0, 2.0, 58.0, DEEP, 1.0)
+        cap(mut st, std.f32.min(head, 480.0), y + 91.0, std.f32.abs(head - 480.0) + 1.0, 2.0, DEEP, 1.0)
+        cap(mut st, head - 1.0, y + 91.0, 2.0, 22.0, DEEP, 1.0)
+        cap(mut st, head - 2.0, 362.0, 4.0, 68.0, HOT, 1.0)
+    }
+    tape(mut st, 366.0, 60.0, n, .None)
+    small(mut v, mut st, "f", "session.trace", 60.0, 448.0, 17.0, RED, a)
+    small(mut v, mut st, "q", "HTTP  PostgreSQL  Redis  SQLite", 900.0 - 31.0 * f.mono_em * 17.0, 448.0, 17.0, DUST, ui.clamp01((s - 1.0) / 0.3))
+}
+
+/// An outlined box, `w` wide and centred on `y`.
+priv fn node(mut st: bloodshot.Stage, x: f32, y: f32, w: f32, a: f32) {
+    cap(mut st, x, y - 26.0, w, 52.0, GROUND, a)
+    cap(mut st, x, y - 26.0, w, 2.0, RED, a)
+    cap(mut st, x, y + 24.0, w, 2.0, RED, a)
+    cap(mut st, x, y - 24.0, 2.0, 48.0, RED, a)
+    cap(mut st, x + w - 2.0, y - 24.0, 2.0, 48.0, RED, a)
+}
+
+/// `n` ticks of a 500-request tape. With `drift`, the ticks before it that changed burn.
+priv fn tape(mut st: bloodshot.Stage, y: f32, h: f32, n: u64, drift: Option<u64>) {
+    for i in 0..n {
+        let x = 60.0 + 840.0 * i.to_f32() / 500.0
+        let tall = 0.45 + 0.55 * dice(i, 41u64)
+        let changed = drift is .Some(_) && renamed(i)
+        let failed = drift is .None && i == CAUSE[2]
+        let hh = if failed { h } else { h * tall }
+        let ink = if failed { HOT } else if changed { RED } else if drift is .Some(_) { EMBER } else { DEEP }
+        cap(mut st, x, y + h - hh, 1.05, hh, ink, 1.0)
+    }
+}
+
+/// Which 289 of the 500 answers changed: the product pages.
+priv fn renamed(i: u64) -> bool { (i * 73 + 211) % 500 < 289 }
+
+/// The same tape against the next build. What changed stands out.
+priv fn replay_shot(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let s = t - REPLAY
+    title(f.replay, mut st, 60.0, 128.0, t, REPLAY, RED)
+    let a = ui.clamp01(s / 0.2)
+    small(mut v, mut st, "b1", "recorded", 60.0, 164.0, 17.0, DUST, a)
+    tape(mut st, 188.0, 46.0, 500, .None)
+    small(mut v, mut st, "b2", "next build", 60.0, 256.0, 17.0, RED, a)
+    let done = go(t, REPLAY + 0.5, 1.5, bloodshot.Ease.CubicInOut)
+    let n = (500.0 * done).to_u64()
+    tape(mut st, 280.0, 46.0, n, .Some(n))
+    if done > 0.0 && done < 1.0 { cap(mut st, 58.0 + 840.0 * done, 184.0, 4.0, 146.0, HOT, 1.0) }
+    let d = REPLAY + 2.0
+    if t >= d {
+        let push = 1.0 + 0.07 * hit(t, d, 0.35)
+        let ink = bloodshot.mix_color(RED, HOT, 0.7 * hit(t, d, 0.6))
+        f.times.draw(mut st, bloodshot.DisplaySpot { x: 900.0, y: 470.0, align: 1.0, scale: push, ink })
+    }
+    small(mut v, mut st, "d0", "GET /products/:id", 60.0, 376.0, 19.0, HOT, ui.clamp01((t - d) / 0.12))
+    small(mut v, mut st, "d1", "$$.name  removed", 60.0, 408.0, 19.0, RED, ui.clamp01((t - d - 0.25) / 0.12))
+    small(mut v, mut st, "d2", "$$.title added", 60.0, 438.0, 19.0, RED, ui.clamp01((t - d - 0.5) / 0.12))
+}
+
+priv const GRID_X: f32 = 484.0
+priv const GRID_Y: f32 = 104.0
+priv const PITCH: f32 = 16.8
+
+priv fn cell_x(i: u64) -> f32 { GRID_X + (i % 25).to_f32() * PITCH }
+priv fn cell_y(i: u64) -> f32 { GRID_Y + (i / 25).to_f32() * PITCH }
+
+/// 500 cells. The search drops what does not matter until three are left.
+priv fn shrink_shot(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    let s = t - SHRINK
+    title(f.shrink, mut st, 60.0, 128.0, t, SHRINK, RED)
+    let cut = SHRINK + 1.5
+    let probe = SHRINK + 2.5
+    let last = SHRINK + 4.5
+    let tail = go(t, cut, 0.45, bloodshot.Ease.QuadInOut)
+    // How many requests each of the ten later runs sent, from the real search.
+    let sent: [u64; 10] = [1, 2, 3, 1, 2, 1, 2, 3, 3, 3]
+    let k = if t < probe { 0 } else { std.num.min<u64>(((t - probe) / 0.2).to_u64(), 9) }
+    let away = go(t, last, 0.7, bloodshot.Ease.CubicIn)
+    for i in 0..500 {
+        let arrive = SHRINK + 0.1 + 0.9 * ((i % 25) + (i / 25)).to_f32() / 44.0
+        let on = go(t, arrive, 0.16, bloodshot.Ease.CubicOut)
+        if on <= 0.0 { continue }
+        let is_cause = i == CAUSE[0] || i == CAUSE[1] || i == CAUSE[2]
+        if is_cause && t >= last { continue }
+        let x = cell_x(i)
+        let y = cell_y(i)
+        let after = i > CAUSE[2]
+        let gone = if after { ui.clamp01(tail * 2.0 - (i - CAUSE[2]).to_f32() / 48.0) } else { 0.0 }
+        let failed = i == CAUSE[2] && t >= SHRINK + 1.0
+        let dim = if t < probe { 1.0 } else { mix(1.0, 0.42, go(t, probe, 0.3, bloodshot.Ease.CubicOut)) }
+        let fall = away * (0.5 + 0.9 * dice(i, 51u64))
+        let a = on * (1.0 - gone) * dim * (1.0 - ui.clamp01(fall * 1.3)) * (1.0 - away)
+        let lit = is_cause && t >= probe && i >= CAUSE[3 - sent[k]]
+        let ink = if failed || lit { HOT } else { DEEP }
+        let keep = if failed || lit { 1.0 } else { a }
+        cap(mut st, x, y + 260.0 * fall * fall, 11.6 * on, 11.6 * on, ink, keep)
+    }
+    // The count, and the run it took.
+    let n: u64 = if t >= last { 3 } else if t >= cut + 0.25 { 452 } else { 500 }
+    let bang = hit(t, last, 0.5)
+    let ink = bloodshot.mix_color(RED, HOT, 0.85 * hit(t, last, 0.8))
+    number(f, mut st, n, 56.0, 372.0, 1.0 + 0.08 * bang, ink, ui.clamp01((s - 0.2) / 0.15))
+    let run: u64 = if t < cut { 0 } else if t < probe { 1 } else { k + 2 }
+    if t < last {
+        small(mut v, mut st, "run", "run $run", 60.0, 404.0, 20.0, RED, ui.clamp01((t - cut) / 0.1))
+    } else {
+        small(mut v, mut st, "run", "11 runs, 0.2 seconds", 60.0, 404.0, 20.0, RED, 1.0)
+    }
+    // The three leave the grid and become lines you can read.
+    let names = ["#152 POST   /carts", "#302 DELETE /carts/:id", "#452 POST   /carts/:id/pay"]
+    if t >= last {
+        for j in 0..3 {
+            let go0 = last + 0.25 + 0.12 * j.to_f32()
+            let u = go(t, go0, 0.6, bloodshot.Ease.ExpoInOut)
+            let ty = 196.0 + 74.0 * j.to_f32()
+            let x = mix(cell_x(CAUSE[j]), 484.0, u)
+            let y = mix(cell_y(CAUSE[j]), ty, u)
+            let size = mix(11.6, 20.0, u)
+            // A thread joins them: the same cart runs through all three.
+            if j < 2 {
+                let grow = go(t, last + 1.15 + 0.2 * j.to_f32(), 0.25, bloodshot.Ease.CubicOut)
+                cap(mut st, 493.0, ty + 26.0, 2.0, 42.0 * grow, RED, 1.0)
+            }
+            cap(mut st, x, y, size, size, HOT, 1.0)
+            small(mut v, mut st, "n$j", names[j], 520.0, ty - 3.0, 20.0, RED, ui.clamp01((t - go0 - 0.45) / 0.15))
+        }
+        small(mut v, mut st, "boom", "500", 520.0, 196.0 + 148.0 + 27.0, 20.0, HOT, ui.clamp01((t - last - 1.7) / 0.1))
+    }
+}
+
+/// Secrets are covered before anything is written.
+priv fn secret_shot(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    title(f.secrets, mut st, 60.0, 128.0, t, SECRET, RED)
+    title(f.disk, mut st, 60.0, 236.0, t, SECRET + 0.25, RED)
+    let size: f32 = 24.0
+    let em = f.mono_em * size
+    let keys = ["Authorization: Bearer ", "Cookie: session=", "password="]
+    let values = ["eyJhbGciOiJIUzI1NiJ9.e30", "8d1f0c7b52aa", "correct-horse-battery"]
+    for j in 0..3 {
+        let y = 318.0 + 48.0 * j.to_f32()
+        let a = ui.clamp01((t - SECRET - 0.5 - 0.1 * j.to_f32()) / 0.12)
+        let x = 60.0 + keys[j].len.to_f32() * em
+        let w = values[j].len.to_f32() * em
+        let c = SECRET + 1.0 + 0.5 * j.to_f32()
+        let u = go(t, c, 0.2, bloodshot.Ease.CubicIn)
+        small(mut v, mut st, "k$j", keys[j], 60.0, y, size, DUST, a)
+        small(mut v, mut st, "v$j", values[j], x, y, size, HOT, a * (1.0 - ui.clamp01((t - c) / 0.11)))
+        // The bar covers the value, then closes up to the width of the mask.
+        let z = go(t, c + 0.25, 0.25, bloodshot.Ease.CubicInOut)
+        let full = mix(w, 10.0 * em + 12.0, z)
+        cap(mut st, x + 2.0, y - 1.0, full * u, 34.0, RED, 1.0)
+        small(mut v, mut st, "m$j", "[REDACTED]", x + 8.0, y, size, GROUND, ui.clamp01((t - c - 0.5) / 0.1))
+    }
+}
+
+/// Two people book one seat at the same moment.
+priv fn race_shot(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    title(f.races, mut st, 60.0, 128.0, t, RACE, RED)
+    title(f.too, mut st, 60.0, 236.0, t, RACE + 0.25, RED)
+    let a = ui.clamp01((t - RACE - 0.4) / 0.15)
+    let one = go(t, RACE + 0.5, 1.0, bloodshot.Ease.Linear)
+    let two = go(t, RACE + 0.8, 1.0, bloodshot.Ease.Linear)
+    small(mut v, mut st, "r1", "#70 POST /seats/39/book", 60.0, 298.0, 18.0, RED, a)
+    small(mut v, mut st, "r2", "#72 POST /seats/39/book", 60.0, 372.0, 18.0, RED, a)
+    let clash = RACE + 1.5
+    let on = go(t, clash, 0.15, bloodshot.Ease.CubicOut)
+    cap(mut st, 400.0, 296.0, 340.0 * one, 30.0, DEEP, 1.0)
+    cap(mut st, 502.0, 370.0, 340.0 * two, 30.0, DEEP, 1.0)
+    // Where they overlap.
+    if on > 0.0 {
+        let glow = bloodshot.mix_color(RED, HOT, 0.8 * hit(t, clash, 0.7))
+        cap(mut st, 502.0, 296.0, 238.0 * on, 30.0, glow, 1.0)
+        cap(mut st, 502.0, 370.0, 238.0 * on, 30.0, glow, 1.0)
+        cap(mut st, 502.0, 330.0, 2.0, 36.0, RED, on)
+        cap(mut st, 738.0, 330.0, 2.0, 36.0, RED, on)
+    }
+    small(mut v, mut st, "rs", "500", 860.0, 374.0, 18.0, HOT, ui.clamp01((t - RACE - 1.8) / 0.1))
+    small(mut v, mut st, "rf", "122 requests, 2 left, still overlapping", 60.0, 446.0, 20.0, RED, ui.clamp01((t - RACE - 2.0) / 0.15))
+}
+
+/// The answer is identical. The database did ten times the work.
+priv fn query_shot(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, t: f32) {
+    title(f.same, mut st, 60.0, 128.0, t, QUERY, RED)
+    let c = QUERY + 1.0
+    if t >= c {
+        let push = 1.0 + 0.06 * hit(t, c, 0.35)
+        let ink = bloodshot.mix_color(RED, HOT, 0.75 * hit(t, c, 0.7))
+        f.json.draw(mut st, bloodshot.DisplaySpot { x: 60.0, y: 236.0, align: 0.0, scale: push, ink })
+    }
+    small(mut v, mut st, "g", "GET /posts", 60.0, 296.0, 20.0, HOT, ui.clamp01((t - QUERY - 0.3) / 0.15))
+    small(mut v, mut st, "g1", "200, not a byte different", 60.0, 326.0, 17.0, DUST, ui.clamp01((t - QUERY - 0.5) / 0.15))
+    for i in 0..11 {
+        let b = if i == 0 { QUERY + 0.5 } else { c + 0.07 * i.to_f32() }
+        let u = go(t, b, 0.16, bloodshot.Ease.CubicOut)
+        let x = 574.0 + (if i == 0 { 0.0 } else { 26.0 })
+        let y = 76.0 + 35.0 * i.to_f32()
+        cap(mut st, x - 14.0, y + 4.0, 5.0, 14.0, if i == 0 { DEEP } else { HOT }, u)
+        let text = if i == 0 { "SELECT id, title FROM posts ..." } else { "SELECT name FROM authors ..." }
+        small(mut v, mut st, "sql$i", typed(text, u), x, y, 17.0, if i == 0 { DUST } else { RED }, u)
+    }
+}
+
+/// Three words, one a beat.
+priv fn chant(f: Film, mut st: bloodshot.Stage, t: f32) {
+    let k = std.num.min<u64>(((t - CHANT) / 0.5).to_u64(), 2)
+    let since = t - CHANT - 0.5 * k.to_f32()
+    let push = 1.0 + 0.05 * hit(since, 0.0, 0.3)
+    let spot = bloodshot.DisplaySpot { x: W * 0.5, y: f.record2.baseline_for_center(270.0), scale: push, ink: RED }
+    if k == 0 { f.record2.draw(mut st, spot) } else if k == 1 { f.replay2.draw(mut st, spot) } else { f.shrink2.draw(mut st, spot) }
+}
+
+priv fn centred(f: Film, mut v: ui.View<bloodshot.PreviewMsg>, mut st: bloodshot.Stage, key: str, text: str, y: f32, size: f32, ink: ui.Color, a: f32) {
+    small(mut v, mut st, key, text, W * 0.5 - text.len.to_f32() * f.mono_em * size * 0.5, y, size, ink, a)
+}
+
+impl bloodshot.Painter for Film {
+    fn draw(f: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        let root = v.style(ui.Style { bg: .Some(GROUND) })
+        v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.bleed_begin(v)
+            let flare: f32 = 0.0
+            if t < CODE {
+                traffic(f, mut stage, mut v, t)
+                flare = hit(t, FAILS, 0.5)
+            } else if t < RECORD {
+                if t < 6.3 { bleed(f, mut stage, mut v, t) }
+                if t > 5.6 { clamp(f, mut stage, mut v, t, 5.6, CLAMP) }
+                centred(f, mut v, mut stage, "tag", "finds the requests that break your API", 356.0, 21.0, RED, ui.clamp01((t - 8.2) / 0.25))
+                flare = hit(t, CODE, 0.5) + hit(t, CLAMP, 0.5)
+            } else if t < REPLAY {
+                record_shot(f, mut stage, mut v, t)
+            } else if t < SHRINK {
+                replay_shot(f, mut stage, mut v, t)
+            } else if t < SECRET {
+                shrink_shot(f, mut stage, mut v, t)
+                flare = hit(t, SHRINK + 4.5, 0.6)
+            } else if t < RACE {
+                secret_shot(f, mut stage, mut v, t)
+            } else if t < QUERY {
+                race_shot(f, mut stage, mut v, t)
+            } else if t < CHANT {
+                query_shot(f, mut stage, mut v, t)
+            } else if t < LOCKUP {
+                chant(f, mut stage, t)
+            } else {
+                clamp(f, mut stage, mut v, t, LOCKUP, LOCKUP + 0.5)
+                centred(f, mut v, mut stage, "tag", "record. replay. shrink.", 356.0, 21.0, RED, ui.clamp01((t - LOCKUP - 2.0) / 0.25))
+                centred(f, mut v, mut stage, "url", "github.com/MO22BARY/hemostat", 460.0, 17.0, DUST, ui.clamp01((t - LOCKUP - 2.5) / 0.25))
+                flare = hit(t, LOCKUP + 0.5, 0.5)
+            }
+            stage.bleed_end(v)
+            let halo = bloodshot.HalationPass {
+                tight_radius_px: 9.0, tight_intensity: 0.42, wide_radius_px: 90.0, wide_intensity: 0.30
+                threshold: 0.10, knee: 0.08, flare: 0.35 * flare
+            }
+            halo.adjust(mut stage, v, GROUND)
+            let out = go(t, END - 0.6, 0.55, bloodshot.Ease.CubicInOut)
+            if out > 0.0 {
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: out })
+                cap(mut stage, 0.0, 0.0, W, H, GROUND, 1.0)
+                stage.layer_end(v)
+            }
+        }
+    }
+}
+
+// ── Sound ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn soundtrack() -> audio.Buffer {
+    let end = at(END)
+    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), end)
+    score.space(1.6, 12.0, 0.55, 0.9)
+    let kit = audio.Rack.braun_kit()
+    let sub = audio.Rack.warm_analog_sub()
+    let glass = audio.Rack.glass_fm_pluck()
+    // Bars are two seconds. Traffic: a nervous tick and a low pulse, cut dead by the failure.
+    score.drums(kit, .ClosedHat, 1u32, 1u32, "..o.x.o.x.o.x.o.", "")
+    score.drums(kit, .ClosedHat, 2u32, 2u32, "x.o.x.o.........", "")
+    score.pluck(glass, 1u32, 1u32, "....1...1...1...", "3...3...4...5...", 4)
+    score.pluck(glass, 2u32, 2u32, "1.1.1.1.........", "5.5.6.7.........", 4)
+    // The body of the film: bars 6 to 19.
+    score.drums(kit, .Kick, 6u32, 7u32, "x.......x.......", "8.......7.......")
+    score.drums(kit, .ClosedHat, 6u32, 9u32, "..x...x...x...x.", "..4...4...4...5.")
+    score.drums(kit, .Kick, 8u32, 9u32, "x...x...x...x...", "8...6...8...6...")
+    score.bass(sub, 6u32, 7u32, "1~~~~~..1~..3~..", "7.......6...6...", 1, 0.0)
+    score.bass(sub, 8u32, 9u32, "6~~~~~..6~..5~..", "7.......6...6...", 1, 0.0)
+    score.pluck(glass, 6u32, 7u32, "1.5.8.5.1.5.8.5.", "4.3.5.3.4.3.5.3.", 4)
+    score.pluck(glass, 8u32, 9u32, "1.6.8.6.1.5.7.5.", "4.3.5.3.4.3.5.3.", 4)
+    // The search: tighter and tighter until the drop at 23 s.
+    score.drums(kit, .Kick, 10u32, 11u32, "x...x...x...x...", "8...7...8...7...")
+    score.drums(kit, .ClosedHat, 10u32, 11u32, "x.x.x.x.x.x.x.x.", "5.3.5.3.5.3.5.4.")
+    score.bass(sub, 10u32, 11u32, "4~~~~~~~5~~~~~~~", "7.......7.......", 1, 0.0)
+    score.pluck(glass, 10u32, 11u32, "1358135813581358", "3434343545454566", 4)
+    score.drums(kit, .Kick, 13u32, 19u32, "x...x...x...x...", "8...6...8...6...")
+    score.drums(kit, .Clap, 13u32, 19u32, "....x.......x...", "....4.......4...")
+    score.drums(kit, .ClosedHat, 13u32, 19u32, "..x...x...x...x.", "..4...4...4...5.")
+    score.bass(sub, 13u32, 14u32, "1~~~~~..1~..3~..", "7.......6...6...", 1, 0.0)
+    score.bass(sub, 15u32, 16u32, "6~~~~~..6~..5~..", "7.......6...6...", 1, 0.0)
+    score.bass(sub, 17u32, 18u32, "4~~~~~..4~..5~..", "7.......6...6...", 1, 0.0)
+    score.bass(sub, 19u32, 19u32, "5~~~~~~~5~~~~~~~", "7.......8.......", 1, 0.0)
+    score.pluck(glass, 13u32, 16u32, "1.5.8.5.1.5.8.5.", "4.3.5.3.4.3.5.3.", 4)
+    score.pluck(glass, 17u32, 19u32, "4.6.8.6.5.7.9.7.", "4.3.5.3.5.4.6.5.", 4)
+    // Impacts: the failure, the code, the clamp, the three, the end.
+    let boom = audio.BoomSpec {}
+    score.boom(audio.BoomSpec { at_ns: at(FAILS), vel: 0.7, midi: 33.0, ..boom })
+    score.boom(audio.BoomSpec { at_ns: at(CODE), vel: 1.0, ..boom })
+    score.braam(audio.BraamSpec { at_ns: at(CODE), dur_ns: at(1.5), midi: 38.0, vel: 0.55, swell_ms: 60.0 })
+    score.boom(audio.BoomSpec { at_ns: at(CLAMP), vel: 1.0, midi: 38.0, ..boom })
+    score.boom(audio.BoomSpec { at_ns: at(SHRINK + 4.5), vel: 1.0, midi: 38.0, ..boom })
+    score.boom(audio.BoomSpec { at_ns: at(LOCKUP + 0.5), vel: 1.0, midi: 38.0, ..boom })
+    for w in 0..3 { score.boom(audio.BoomSpec { at_ns: at(CHANT + 0.5 * w.to_f32()), vel: 0.65, decay_ms: 300.0, midi: 33.0 + 2.0 * w.to_f32(), ..boom }) }
+    let swell = audio.SwellCue {}
+    score.swell(audio.SwellCue { end_ns: at(CLAMP), len_ns: at(0.7), ..swell })
+    score.swell(audio.SwellCue { end_ns: at(SHRINK + 4.5), len_ns: at(1.4), ..swell })
+    score.swell(audio.SwellCue { end_ns: at(LOCKUP + 0.5), len_ns: at(0.5), ..swell })
+    // Metal on metal when the jaws meet.
+    for c in [CLAMP, LOCKUP + 0.5] {
+        score.modal_hit(audio.ModalSpec { at_ns: at(c), midi: 74.0, vel: 0.9, material: .Metal, bright: 0.8, room: 0.5 })
+        score.modal_hit(audio.ModalSpec { at_ns: at(c), midi: 81.0, vel: 0.5, material: .Metal, bright: 0.9, room: 0.5 })
+    }
+    // The search ticks once a run, the three lines and the three bars land on their own notes.
+    for i in 0..10 { score.cue_ns(kit, .FoleyTick, at(SHRINK + 2.5 + 0.2 * i.to_f32()), -6.0, i.to_f32(), 0.3) }
+    for i in 0..3 {
+        let u = i.to_f32()
+        score.glass(audio.GlassSpec { at_ns: at(SHRINK + 5.0 + 0.12 * u), midi: 74.0 + 5.0 * u, vel: 0.5, pan: 0.2 })
+        score.cue_ns(kit, .FoleyLock, at(SECRET + 1.2 + 0.5 * u), -4.0, 0.0, 0.0)
+    }
+    score.glass(audio.GlassSpec { at_ns: at(RACE + 1.5), midi: 75.0, vel: 0.6 })
+    score.glass(audio.GlassSpec { at_ns: at(RACE + 1.5), midi: 74.0, vel: 0.6 })
+    for i in 1..11 { score.cue_ns(kit, .FoleyTick, at(QUERY + 1.0 + 0.07 * i.to_f32()), -8.0, i.to_f32() * 0.7, 0.4) }
+    // The last chord.
+    for m in [62.0f32, 69.0, 74.0, 77.0] {
+        score.glass(audio.GlassSpec { at_ns: at(LOCKUP + 1.65), midi: m, vel: 0.42, decay_mul: 3.0 })
+    }
+    score.bass_note_ns(sub, at(LOCKUP + 0.5), at(3.5), 38.0, 0.7, 0.0)
+    score.tail_fade(at(END - 1.0))
+    score.master_target(-15.5, -1.6)
+    score.bounce(audio.KitBank.empty())
+}
+
+pub fn scene(wav: Option<str>) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let film = new_film()?
+    let seq = bloodshot.Seq.new()
+    let beats: [(f32, str); 10] = [
+        (1.0, "500 requests"), (CODE, "The 500"), (CLAMP, "Clamp"), (RECORD, "Record"), (REPLAY, "Replay")
+        (SHRINK, "Shrink"), (SECRET, "Secrets"), (RACE, "Races"), (QUERY, "Queries"), (LOCKUP, "Lockup")
+    ]
+    for b in beats {
+        seq.seek(at(b.0))
+        let _ = seq.beat(b.1)
+    }
+    seq.seek(at(END))
+    let clips: Vec<bloodshot.AudioClip> = match wav {
+        .Some(path) => {
+            bloodshot.write_wav_i16(path, soundtrack())?
+            [bloodshot.AudioClip.single(path)]
+        }
+        .None => []
+    }
+    bloodshot.Scene<Film> {
+        title: "Hemostat", duration_ns: at(END), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { deep: true, shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }
+        rig: film
+        audio: clips
+        fonts: [
+            bloodshot.FontSpec { slot: TITLE, spec: "assets/fonts/anton.ttf" }
+            bloodshot.FontSpec { slot: MONO, spec: "assets/fonts/jetbrains-mono-800.ttf" }
+        ]
+        cuts: [
+            at(FAILS), at(CODE), at(RECORD), at(REPLAY), at(SHRINK), at(SHRINK + 4.5), at(SECRET), at(RACE), at(QUERY)
+            at(CHANT), at(CHANT + 0.5), at(CHANT + 1.0), at(LOCKUP)
+        ]
+        holds: [
+            bloodshot.Span { start_ns: at(8.6), end_ns: at(RECORD) }
+            bloodshot.Span { start_ns: at(SHRINK + 6.5), end_ns: at(SECRET) }
+            bloodshot.Span { start_ns: at(LOCKUP + 3.0), end_ns: at(END) }
+        ]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        let wav: Option<str> = if opts.uses_audio() { .Some("target/hemostat.wav") } else { .None }
+        bloodshot.run_scene_cli(scene(wav)?, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("Hemostat: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { run(std.os.args()) }
+}
